@@ -7,6 +7,8 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
+from .config import MAX_EPOCHS
+
 
 # ── dataset schemas ────────────────────────────────────────────────────────
 
@@ -79,7 +81,7 @@ class JobCreateRequest(BaseModel):
     dataset_id: int
     device_type: str = "jetson_gpu"
     budget: float
-    epochs: int = 100
+    epochs: int = Field(100, ge=1, le=MAX_EPOCHS)
     warmup: int = 5
     batch_size: int = 64
     workers: int = 4
@@ -118,6 +120,10 @@ class JobResponse(BaseModel):
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
     submitted_by: Optional[str] = None
+    # A training longer than one Expanse job continues in new ones (nas_runner).
+    train_part: Optional[int] = None
+    epochs_done: Optional[int] = None
+    estimated_hours: Optional[float] = None
 
     class Config:
         from_attributes = True

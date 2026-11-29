@@ -95,6 +95,9 @@ def _row_to_job(row) -> JobResponse:
         started_at=row["started_at"],
         finished_at=row["finished_at"],
         submitted_by=row["submitted_by"] if "submitted_by" in row_keys else None,
+        train_part=row.get("train_part"),
+        epochs_done=row.get("epochs_done"),
+        estimated_hours=row.get("estimated_hours"),
     )
 
 

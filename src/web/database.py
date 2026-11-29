@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from pathlib import Path
 
 import psycopg
 import psycopg.rows
@@ -112,6 +113,14 @@ _JOBS_MIGRATION_COLUMNS = {
     # Tapis username of the submitter, whose login the training job runs
     # with. NULL for jobs submitted before this existed.
     "submitted_by": "TEXT",
+    # A training longer than one Expanse job continues in new ones: which
+    # one it is on (1, 2, ...; tapis_job_uuid is that job's), and how many
+    # epochs were done when the latest one started.
+    "train_part": "INTEGER",
+    "epochs_done": "INTEGER",
+    # The training's estimated time on Expanse (services/training_time.py),
+    # in hours; NULL when it couldn't be estimated.
+    "estimated_hours": "REAL",
 }
 
 _DATASETS_MIGRATION_COLUMNS = {
@@ -134,6 +143,9 @@ _DATASETS_MIGRATION_COLUMNS = {
     # The Tapis job copying the upload to Expanse, or deleting it from there
     # ('deleting'), so a restart can pick it up again.
     "remote_job_uuid": "TEXT",
+    # How many images train/ holds, for the training-time estimate. NULL for
+    # uploads made before this existed.
+    "train_images": "INTEGER",
 }
 
 
@@ -191,7 +203,9 @@ def init_db() -> None:
             if settings.tapis_enabled:
                 from .services.tapis_service import dataset_job_uuid
                 ready = 1 if dataset_job_uuid(ds.get("remote_path")) else 0
+            from .services.dataset_service import count_train_images
             conn.execute(
-                "UPDATE datasets SET remote_path=%s, is_ready=%s WHERE name=%s AND is_upload=0",
-                (ds.get("remote_path"), ready, ds["name"]),
+                "UPDATE datasets SET remote_path=%s, is_ready=%s, train_images=%s "
+                "WHERE name=%s AND is_upload=0",
+                (ds.get("remote_path"), ready, count_train_images(Path(ds["path"])), ds["name"]),
             )

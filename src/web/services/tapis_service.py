@@ -7,8 +7,9 @@ Expanse the same way, as jobs. This module owns every Tapis interaction;
 nas_runner and dataset_service drive it.
 
 Every call is made with the user's own login: the access token passed in,
-which the ICICLE pod gives this service (see user_tokens). This module holds
-no credentials of its own.
+which the ICICLE pod gives this service, or a renewal of a login the user let
+the service keep while their training runs (see user_tokens). The service's
+own OAuth client is used only for that keeping and renewing.
 
 The jobs run through two apps in tapis/, owned by one ICICLE account and
 shared with all ICICLE users. Each app fixes where and how its jobs run --
@@ -37,6 +38,7 @@ MODEL_FILE = "model.pt"                      # TorchScript, when the job exports
 CHECKPOINT_FILE = "best-params_rank0.pth"    # always present
 METRICS_FILE = "best_metrics.json"
 LOG_FILE = "tapisjob.out"
+EPOCHS_FILE = "train_metrics.csv"            # a line per epoch trained in that job
 
 # Where the upload app keeps each upload: a folder per upload job, named after
 # the job, holding the unpacked dataset (tapis/fnas-lcd-expanse-upload-*.json).
@@ -76,6 +78,38 @@ def get_userinfo(access_token: str) -> str:
         raise RuntimeError(f"Tapis userinfo request failed "
                            f"({resp.status_code}): {resp.text[:300]}")
     return resp.json()["result"]["username"]
+
+
+# ── keeping a user's login (the service's OAuth client) ────────────────────
+
+def _client_token_request(payload: dict) -> dict:
+    """Ask Tapis for tokens as the service's OAuth client. Returns the new
+    access token, and the refresh token with how many seconds it lasts
+    (None if Tapis sent none)."""
+    import requests
+
+    resp = requests.post(f"{settings.tapis_base_url}/v3/oauth2/tokens", timeout=30, json={
+        **payload, "client_id": settings.tapis_client_id, "client_key": settings.tapis_client_key})
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Tapis token request failed ({resp.status_code}): {resp.text[:300]}")
+    result = resp.json()["result"]
+    refresh = result.get("refresh_token") or {}
+    return {"access_token": result["access_token"]["access_token"],
+            "refresh_token": refresh.get("refresh_token"),
+            "refresh_expires_in": refresh.get("expires_in")}
+
+
+def exchange_login_code(code: str, redirect_uri: str) -> dict:
+    """The tokens for the one-time code Tapis's login page sends back
+    (see _client_token_request)."""
+    return _client_token_request({"grant_type": "authorization_code", "code": code,
+                                  "redirect_uri": redirect_uri})
+
+
+def renew_login(refresh_token: str) -> dict:
+    """New tokens for a kept login (see _client_token_request). Tapis
+    replaces the refresh token too, and the old one stops working."""
+    return _client_token_request({"grant_type": "refresh_token", "refresh_token": refresh_token})
 
 
 # One tapipy client per token (keyed by its hash). Building one is slow-ish and, without a tenant
@@ -121,6 +155,7 @@ def build_job_body(
     warmup: Optional[int] = None,
     max_minutes: Optional[int] = None,
     submitted_by: Optional[str] = None,
+    resume_from: Optional[str] = None,
 ) -> dict:
     """Assemble a training job request.
 
@@ -140,7 +175,12 @@ def build_job_body(
     The job's folders, allocation, queue and container settings are fixed in
     the app, and the job script in the image (src/training/expanse_job.py)
     accepts only these arguments.
+
+    `resume_from` names the training job whose training this one continues,
+    from the checkpoints it saved before Expanse's time limit stopped it.
     """
+    if resume_from is not None and not re.fullmatch(_JOB_UUID, resume_from):
+        raise ValueError(f"not a training job id: {resume_from!r}")
     upload_uuid = dataset_job_uuid(remote_dataset_path)
     if upload_uuid is None:
         raise TapisNotConfigured(
@@ -166,6 +206,8 @@ def build_job_body(
         app_args.append({"name": "lr", "arg": f"--lr_per_256 {lr}"})
     if warmup is not None:
         app_args.append({"name": "warmup", "arg": f"--warmup {warmup}"})
+    if resume_from is not None:
+        app_args.append({"name": "resume_from", "arg": f"--resume_from {resume_from}"})
 
     return {
         "name": name,
@@ -233,6 +275,17 @@ def cancel(token: str, uuid: str) -> None:
     _call("cancelJob", token, jobUuid=uuid)
 
 
+def ended_by_time_limit(uuid: str, username: str) -> bool:
+    """Whether Slurm stopped an ended job at its time limit, read with its
+    owner's newest token. False if Tapis can't say: the job then counts as
+    failed for another reason."""
+    token = user_tokens.wait_for(username)
+    try:
+        return getattr(_call("getJob", token, jobUuid=uuid), "condition", None) == "SCHEDULER_TIMEOUT"
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # Consecutive failed status checks after which a job counts as lost.
 _MAX_STATUS_FAILURES = 5
 
@@ -289,6 +342,18 @@ def download_output(token: str, uuid: str, name: str) -> Optional[bytes]:
     if isinstance(data, str):
         data = data.encode()
     return data
+
+
+def epochs_done(uuid: str, username: str) -> Optional[int]:
+    """How many epochs a training had finished when its Expanse job ended:
+    the last epoch in the trainer's EPOCHS_FILE, which lists the epochs that
+    job trained. None if it trained none (or the file can't be read)."""
+    data = download_output(user_tokens.wait_for(username), uuid, EPOCHS_FILE)
+    lines = (data or b"").decode(errors="replace").strip().splitlines()[1:]  # after the header
+    try:
+        return int(lines[-1].split(",")[0]) + 1 if lines else None  # epochs count from 0
+    except ValueError:
+        return None
 
 
 def failure_detail(uuid: str, username: str, state: str, log_chars: int = 2000) -> str:

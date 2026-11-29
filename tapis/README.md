@@ -3,7 +3,10 @@
 FNAS-LCD's jobs on SDSC Expanse run through two Tapis apps:
 
 - `fnas-lcd-expanse-train-0.1.0.app.json` trains one searched architecture
-  on one GPU (queue `tapisGPUshared`).
+  on one GPU (queue `tapisGPUshared`). Its jobs run at most 800 minutes; a
+  training that needs longer continues in a new job, which reads the
+  stopped job's checkpoints (training jobs see the training folders,
+  `/jobs/fnas-lcd/training`, read-only).
 - `fnas-lcd-expanse-upload-0.1.0.app.json` copies an uploaded dataset onto
   Expanse, or deletes one (queue `tapisShared`). Tapis downloads the dataset
   from a temporary link the service gives it.
@@ -39,3 +42,17 @@ The image tag in both files must match `service-version` in
 `icicle-service.yaml`, so that the jobs run the same code as the website; the
 script checks this. When `service-version` changes, change the tag in both
 files and run the script again.
+
+## The login client
+
+The service keeps a user's login while their training runs through its own
+OAuth client, which sends users back to `<PUBLIC_URL>/auth/tapis/callback`.
+Register it once, as the account it should belong to:
+
+    .venv/bin/python tapis/register_client.py
+
+It asks for that account's Tapis password, which is never printed or saved,
+and prints the client's id and key once. Put them in the pod's settings:
+`TAPIS_CLIENT_ID` as an environment variable and `TAPIS_CLIENT_KEY` in its
+secret map, never in the repository. To replace the key, delete the client
+(`DELETE /v3/oauth2/clients/<id>`) and register it again.

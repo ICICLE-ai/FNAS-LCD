@@ -31,6 +31,11 @@ async def lifespan(app: FastAPI):
     from web.services.storage_service import ensure_bucket
     from web.services import dataset_service, resumable_uploads
 
+    if settings.tapis_enabled and not (settings.tapis_client_id and settings.tapis_client_key):
+        # Without its OAuth client the site can't keep users' logins, and a
+        # training longer than one Expanse job would stall between jobs.
+        raise RuntimeError("TAPIS_CLIENT_ID and TAPIS_CLIENT_KEY must be set "
+                           "(see tapis/register_client.py)")
     ensure_storage_dirs()
     init_db()
     ensure_bucket()
@@ -165,7 +170,7 @@ from fastapi import Depends, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from web.deps import AuthRequired, require_login
-from web.routers import api, ui, uploads
+from web.routers import api, auth, ui, uploads
 
 
 @app.exception_handler(AuthRequired)
@@ -187,6 +192,7 @@ _gate = [Depends(require_login)]
 app.include_router(ui.router, dependencies=_gate)    # HTML pages (no prefix)
 app.include_router(api.router, dependencies=_gate)   # JSON API (/api prefix)
 app.include_router(uploads.router, dependencies=_gate)  # the upload page's resumable uploads
+app.include_router(auth.router, dependencies=_gate)  # keeping a user's login (/auth/tapis)
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────

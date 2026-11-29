@@ -61,6 +61,16 @@
         <tr><th>Submitted by</th><td>{{ job.submitted_by or "—" }}</td></tr>
         <tr><th>Device</th><td>{{ job.device_type }}</td></tr>
         <tr><th>Budget</th><td>{{ "%.2f"|format(job.budget) }}</td></tr>
+        <tr><th>Epochs</th><td>{{ job.epochs }}</td></tr>
+        {% if job.estimated_hours is not none %}
+        {% set hours = job.estimated_hours|round|int %}
+        <tr><th>Estimated training time</th><td>
+            {% if job.estimated_hours < 1 %}under an hour{% elif job.estimated_hours < 48 %}about {{ hours }} hour{{ 's' if hours != 1 }}{% else %}about {{ (job.estimated_hours / 24)|round|int }} days{% endif %}
+            on Expanse, not counting queue waits</td></tr>
+        {% endif %}
+        {% if job.status == 'training' and job.train_part and job.train_part > 1 %}
+        <tr><th>Progress</th><td>{{ job.epochs_done }} of {{ job.epochs }} epochs done; now in Expanse job {{ job.train_part }}</td></tr>
+        {% endif %}
         {% if job.structure_str %}
         <tr><th>Architecture</th><td><code style="word-break:break-all;">{{ job.structure_str }}</code></td></tr>
         {% endif %}
@@ -74,17 +84,23 @@
 </div>
 
 {% if tapis_enabled and job.status in ('pending', 'searching', 'training', 'exporting') %}
-<p class="muted">You can close this page: the job keeps running on SDSC Expanse. If it
-finishes after your ICICLE login has expired, FNAS-LCD collects the model the next time
-you open it.</p>
+{% if login_kept %}
+<p class="muted">You can close this page: the training keeps running on SDSC Expanse, and
+FNAS-LCD starts each next job and collects the model without you.</p>
+{% else %}
+<p class="muted">FNAS-LCD isn't holding your ICICLE login (for example after a restart), so the
+next job starts when you next open FNAS-LCD.</p>
+<a href="/auth/tapis/login" class="btn">Let FNAS-LCD continue without me</a>
+{% endif %}
 {% endif %}
 
 <div class="actions" style="margin-top:20px;">
     {% if job.status == 'completed' %}
     <a href="/api/download/{{ job.id }}" class="btn btn-primary">Download Model (.pt)</a>
     {% endif %}
-    {% if job.status in ('pending', 'searching') %}
-    <form method="post" action="/api/jobs/{{ job.id }}/cancel" style="display:inline">
+    {% if job.status in ('pending', 'searching', 'training') %}
+    <form method="post" action="/api/jobs/{{ job.id }}/cancel" style="display:inline"
+          onsubmit="return confirm('Cancel this job? The training done so far will be lost.');">
         <button type="submit" class="btn btn-danger">Cancel Job</button>
     </form>
     {% endif %}

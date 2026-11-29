@@ -60,9 +60,10 @@ S3_BUCKET = os.environ.get("S3_BUCKET", "fnas-lcd-models")
 # Training runs as a Tapis job on Expanse rather than in this container: the
 # service submits, polls, and fetches the resulting model. Uploaded datasets
 # are copied there by Tapis jobs too. Every Tapis call uses the logged-in
-# user's own token (see services/user_tokens.py); the service holds no Tapis
-# credentials. With TAPIS_ENABLED=0 the service keeps its local behaviour, so
-# `docker compose up` works with no Tapis at all.
+# user's own login (see services/user_tokens.py); the service's only Tapis
+# credential of its own is its OAuth client (TAPIS_CLIENT_ID/KEY below). With
+# TAPIS_ENABLED=0 the service keeps its local behaviour, so `docker compose
+# up` works with no Tapis at all.
 TAPIS_ENABLED = os.environ.get("TAPIS_ENABLED", "0") not in ("0", "", "false", "False")
 # When hosted behind a platform that logs users in and hands the app their
 # Tapis token as an `X-Tapis-Token` cookie (e.g. an ICICLE pod), require a
@@ -71,6 +72,12 @@ TAPIS_ENABLED = os.environ.get("TAPIS_ENABLED", "0") not in ("0", "", "false", "
 # portal in front of it.
 REQUIRE_TAPIS_TOKEN = os.environ.get("REQUIRE_TAPIS_TOKEN", "0") not in ("0", "", "false", "False")
 TAPIS_BASE_URL = os.environ.get("TAPIS_BASE_URL", "https://icicleai.tapis.io")
+# The service's own OAuth client in the Tapis tenant (made with
+# tapis/register_client.py), with which it keeps each user's login while
+# their training runs (routers/auth.py). Required with Tapis enabled: the
+# service doesn't start without them.
+TAPIS_CLIENT_ID = os.environ.get("TAPIS_CLIENT_ID", "")
+TAPIS_CLIENT_KEY = os.environ.get("TAPIS_CLIENT_KEY", "")
 # The two apps the jobs run through (definitions in tapis/): one trains a
 # model, the other copies an uploaded dataset onto Expanse or deletes one.
 TAPIS_APP_ID = os.environ.get("TAPIS_APP_ID", "fnas-lcd-expanse-train")
@@ -79,8 +86,17 @@ TAPIS_UPLOAD_APP_ID = os.environ.get("TAPIS_UPLOAD_APP_ID", "fnas-lcd-expanse-up
 TAPIS_UPLOAD_APP_VERSION = os.environ.get("TAPIS_UPLOAD_APP_VERSION", "0.1.0")
 TAPIS_POLL_SECONDS = int(os.environ.get("TAPIS_POLL_SECONDS", "30"))
 # Expanse's Tapis queues end any job after 800 minutes, so a training job
-# can't ask for more. Shown to users on the search page.
+# can't ask for more; a training that needs longer continues in a new job.
+# Shown to users on the search page.
 TAPIS_MAX_MINUTES = min(int(os.environ.get("TAPIS_MAX_MINUTES", "800")), 800)
+# A training estimated to take longer than this on Expanse
+# (services/training_time.py) is refused before it starts, as it would hold
+# the shared allocation's GPUs too long. The refusal names the limit.
+MAX_TRAINING_DAYS = 7
+# The most epochs a job may ask for, a sanity bound checked here and by the
+# training jobs (training/expanse_job.py); the error names it. Datasets whose
+# training time can be estimated are held to MAX_TRAINING_DAYS first.
+MAX_EPOCHS = 10_000
 # Expanse runs at most this many jobs per user per queue at once; more wait.
 # Not enforced here, only stated on the search page.
 EXPANSE_JOBS_PER_USER = 10
@@ -184,12 +200,16 @@ class AppSettings:
     tapis_enabled: bool = TAPIS_ENABLED
     require_tapis_token: bool = REQUIRE_TAPIS_TOKEN
     tapis_base_url: str = TAPIS_BASE_URL
+    tapis_client_id: str = TAPIS_CLIENT_ID
+    tapis_client_key: str = TAPIS_CLIENT_KEY
     tapis_app_id: str = TAPIS_APP_ID
     tapis_app_version: str = TAPIS_APP_VERSION
     tapis_upload_app_id: str = TAPIS_UPLOAD_APP_ID
     tapis_upload_app_version: str = TAPIS_UPLOAD_APP_VERSION
     tapis_poll_seconds: int = TAPIS_POLL_SECONDS
     tapis_max_minutes: int = TAPIS_MAX_MINUTES
+    max_training_days: int = MAX_TRAINING_DAYS
+    max_epochs: int = MAX_EPOCHS
     expanse_jobs_per_user: int = EXPANSE_JOBS_PER_USER
     dataset_lifetime_days: int = DATASET_LIFETIME_DAYS
     public_url: str = PUBLIC_URL

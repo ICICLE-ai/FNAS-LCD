@@ -27,7 +27,7 @@
           "name": "mode",
           "arg": "train",
           "inputMode": "FIXED",
-          "description": "src/training/expanse_job.py's train mode. The service adds the dataset, the architecture and the training settings; anything else is refused."
+          "description": "src/training/expanse_job.py's train mode. The service adds the dataset, the architecture, the training settings and, when a training continues in a new job, the job it continues from; anything else is refused."
         }
       ],
       "containerArgs": [
@@ -54,6 +54,12 @@
           "arg": "--bind /expanse/lustre/scratch/harvest/temp_project/jobs/fnas-lcd/uploads:/datasets:ro",
           "inputMode": "FIXED",
           "description": "Every uploaded dataset, read-only, as /datasets/<upload job id>/dataset."
+        },
+        {
+          "name": "trainings",
+          "arg": "--bind /expanse/lustre/scratch/harvest/temp_project/jobs/fnas-lcd/training:/trainings:ro",
+          "inputMode": "FIXED",
+          "description": "Every training job's folder, read-only, as /trainings/<training job id>, so a training stopped by Expanse's time limit can continue from its checkpoints in a new job."
         }
       ],
       "schedulerOptions": [

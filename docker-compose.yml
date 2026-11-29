@@ -51,6 +51,8 @@ services:
       TAPIS_ENABLED: ${TAPIS_ENABLED:-0}
       REQUIRE_TAPIS_TOKEN: ${REQUIRE_TAPIS_TOKEN:-0}
       TAPIS_BASE_URL: ${TAPIS_BASE_URL:-https://icicleai.tapis.io}
+      TAPIS_CLIENT_ID: ${TAPIS_CLIENT_ID:-}
+      TAPIS_CLIENT_KEY: ${TAPIS_CLIENT_KEY:-}
       TAPIS_APP_ID: ${TAPIS_APP_ID:-fnas-lcd-expanse-train}
       TAPIS_APP_VERSION: ${TAPIS_APP_VERSION:-0.1.0}
       TAPIS_UPLOAD_APP_ID: ${TAPIS_UPLOAD_APP_ID:-fnas-lcd-expanse-upload}

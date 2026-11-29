@@ -11,12 +11,15 @@ budget, trains it on SDSC Expanse with your ICICLE login, and exports it.</p>
     Limits on SDSC Expanse:
     <ul>
         <li>A training job may wait in Expanse's queue for compute resources before it starts.</li>
-        <li>A training job is stopped after {{ max_job_minutes // 60 }} h {{ max_job_minutes % 60 }} min
-            ({{ max_job_minutes }} minutes).</li>
+        <li>Each job on Expanse is stopped after {{ max_job_minutes // 60 }} h {{ max_job_minutes % 60 }} min
+            ({{ max_job_minutes }} minutes). A training that needs longer continues in a new job,
+            which waits in the queue again.</li>
         <li>At most {{ jobs_per_user }} of your jobs run at a time; more wait their turn.</li>
         <li>Datasets and trained models are kept on Expanse under an account shared by
             ICICLE's services, so other ICICLE users can access them.</li>
     </ul>
+    While your training runs, FNAS-LCD keeps your ICICLE login (in memory only) so it can
+    start the next job without you. You'll be asked once to allow this.
 </div>
 {% else %}
 <p class="muted">Submits a job that searches for the best architecture under your
@@ -59,6 +62,11 @@ budget and exports it (demo: training is skipped).</p>
                 <input type="number" id="budget" name="budget" step="any"
                        required
                        placeholder="e.g. 20 for Jetson, 10000000 for FLOPs">
+            </div>
+            <div class="form-group">
+                <label for="epochs">Epochs</label>
+                <input type="number" id="epochs" name="epochs" value="100" min="1"
+                       max="{{ max_epochs }}" step="1" required>
             </div>
         </div>
 

@@ -89,6 +89,17 @@ def _has_image(folder: Path) -> bool:
                for _, _, names in os.walk(folder) for name in names)
 
 
+def count_train_images(data_dir: Path) -> int | None:
+    """How many images training finds in a dataset's train/ class folders,
+    or None if it has no train/ folder."""
+    train = data_dir / "train"
+    if not train.is_dir():
+        return None
+    return sum(1 for folder in train.iterdir() if folder.is_dir()
+               for _, _, names in os.walk(folder)
+               for name in names if name.lower().endswith(IMAGE_EXTENSIONS))
+
+
 def _some(names: list[str], shown: int = 5) -> str:
     """The first few names, for a message, and how many more there are."""
     more = f" (and {len(names) - shown} more)" if len(names) > shown else ""
@@ -357,7 +368,9 @@ def _accept(ds_id: int, name: str, filename: str, num_classes: int, skipped: int
         description += (f"; skipped {skipped} hidden or macOS metadata "
                         f"file{'s' if skipped > 1 else ''}")
     staged = settings.tapis_enabled
-    _set_dataset(ds_id, path=str(local_upload_dir(ds_id, name)), num_classes=num_classes,
+    folder = local_upload_dir(ds_id, name)
+    _set_dataset(ds_id, path=str(folder), num_classes=num_classes,
+                 train_images=count_train_images(folder),
                  is_ready=0 if staged else 1, description=description,
                  copy_status="copying" if staged else None)
     if staged:

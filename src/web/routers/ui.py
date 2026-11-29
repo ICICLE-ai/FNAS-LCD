@@ -25,6 +25,7 @@ templates.env.globals["failed_upload_days"] = settings.failed_upload_days
 # For the notices about training on Expanse (search, upload and job pages).
 templates.env.globals["tapis_enabled"] = settings.tapis_enabled
 templates.env.globals["max_job_minutes"] = settings.tapis_max_minutes
+templates.env.globals["max_epochs"] = settings.max_epochs
 templates.env.globals["jobs_per_user"] = settings.expanse_jobs_per_user
 templates.env.globals["dataset_lifetime_days"] = settings.dataset_lifetime_days
 
@@ -154,11 +155,15 @@ def search_run(
     dataset_id: int = Form(...),
     device_type: str = Form(...),
     budget: float = Form(...),
+    epochs: int = Form(100),
     session: dict = Depends(get_session),
 ):
     """Submit a job: search, training (when remote training is enabled)
     and export run in the background. Redirects home with a 'submitted'
-    flash; track progress and download from the job's page."""
+    flash; track progress and download from the job's page. With remote
+    training, a user whose login the site isn't keeping is first sent to
+    allow that (routers/auth.py), then to their jobs."""
+    from ..services import user_tokens
     from ..services.job_manager import job_manager
 
     with get_db() as conn:
@@ -170,27 +175,32 @@ def search_run(
     if dev is None:
         raise HTTPException(400, f"Unknown device: {device_type}")
 
-    if not session.get("tapis_username"):
+    def form_error(message: str):
         return templates.TemplateResponse(request, "search.html", {
             "datasets": [_row_to_dataset(r) for r in datasets],
             "devices": [dict(r) for r in devices],
-            "error": "Log in through the ICICLE portal before submitting a job.",
+            "error": message,
         })
+
+    user = session.get("tapis_username")
+    if not user:
+        return form_error("Log in through the ICICLE portal before submitting a job.")
+    if not 1 <= epochs <= settings.max_epochs:
+        return form_error(f"Epochs must be between 1 and {settings.max_epochs:,}.")
 
     try:
         job = job_manager.create_and_start(
             dataset_id=dataset_id,
             device_type=device_type,
             budget=budget,
-            submitted_by=session["tapis_username"],
+            epochs=epochs,
+            submitted_by=user,
         )
     except ValueError as e:
-        return templates.TemplateResponse(request, "search.html", {
-            "datasets": [_row_to_dataset(r) for r in datasets],
-            "devices": [dict(r) for r in devices],
-            "error": str(e),
-        })
+        return form_error(str(e))
 
+    if settings.tapis_enabled and not user_tokens.is_kept(user):
+        return RedirectResponse("/auth/tapis/login", status_code=303)
     return RedirectResponse(f"/?submitted={job.id}", status_code=303)
 
 
@@ -230,7 +240,9 @@ def job_detail(request: Request, job_id: int, session: dict = Depends(get_sessio
                 or row["submitted_by"] != session["tapis_username"]:
             raise HTTPException(404, "Job not found")
         ds = conn.execute("SELECT * FROM datasets WHERE id=%s", (row["dataset_id"],)).fetchone()
+    from ..services import user_tokens
     return templates.TemplateResponse(request, "job_detail.html", {
         "job": _row_to_job(row),
         "dataset": _row_to_dataset(ds) if ds else None,
+        "login_kept": user_tokens.is_kept(session["tapis_username"]),
     })

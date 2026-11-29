@@ -2,8 +2,9 @@
 
 This describes how FNAS-LCD is put together: the web service, how it talks
 to Tapis for remote training, and the identity model that governs who can
-submit and see jobs. For how to run it, see the main `README.md`; for what
-ICICLE's platform needs to host it, see `deployment.md` in this folder.
+submit and see jobs. For using it, see the main `README.md`; for running it
+yourself, `development.md` in this folder; for what ICICLE's platform needs to
+host it, `deployment.md`.
 
 ## Components
 
@@ -28,8 +29,8 @@ Browser ── FastAPI app (src/web/) ── Postgres (job/dataset metadata)
 ## Identity
 
 Every Tapis call runs as a specific user's account. FNAS-LCD makes each call
-with the logged-in user's own Tapis access token, and holds no Tapis
-credentials of its own.
+with the logged-in user's own login. Its only Tapis credential of its own is
+its OAuth client, used to keep a user's login while their training runs.
 
 - **Who the user is.** The hosting platform logs users in and passes their
   token to the app as an `X-Tapis-Token` cookie; the ICICLE pod does this.
@@ -40,8 +41,16 @@ credentials of its own.
   that can look around but not upload datasets or submit jobs.
 - **Background work.** Each user's newest token is kept in memory only
   (`src/web/services/user_tokens.py`), and the threads that track the
-  user's jobs use it. When it has expired, tracking pauses until the user
-  opens FNAS-LCD again; the job itself keeps running on Expanse meanwhile.
+  user's jobs use it. Those tokens last a few hours, while a training can
+  take days, so when a user starts a search the site asks them to let it
+  keep their login (`src/web/routers/auth.py`): through its own OAuth client
+  (`TAPIS_CLIENT_ID`/`TAPIS_CLIENT_KEY`), Tapis's login page gives it a
+  refresh token, which it trades for a new access token whenever the user's
+  has expired. The site checks that the login is the logged-in user's, keeps
+  it in memory only, and forgets it when the user's last job in progress
+  ends, when renewing it fails, or on a restart. Without one, tracking
+  pauses until the user opens FNAS-LCD again; the job itself keeps running
+  on Expanse meanwhile.
 - **The apps.** Jobs run through two Tapis apps (`tapis/`), owned by one
   ICICLE account and shared with every ICICLE user. Each app fixes the
   system, job folders, queue, allocation and container options. Because the
@@ -54,12 +63,21 @@ credentials of its own.
 
 1. **Search** (`src/enumeration/`, `src/scoring/`) runs locally — fast,
    no GPU needed.
-2. **Train.** `src/web/services/nas_runner.py` submits a job with the
-   user's token via `tapis_service.submit_training()`, then polls
-   (`TAPIS_POLL_SECONDS`) until it reaches a terminal state. This is a
-   background thread per job; on restart, `job_manager.resume_interrupted()`
-   re-attaches to anything still `training`/`exporting` in Postgres, and
-   carries on once the job's owner has opened FNAS-LCD again.
+2. **Train.** `src/web/services/nas_runner.py` first estimates the
+   training time (`training_time.py`) and refuses a training expected to
+   take longer than `MAX_TRAINING_DAYS`. It then submits a job with the
+   user's login via `tapis_service.submit_training()`, and polls
+   (`TAPIS_POLL_SECONDS`) until it reaches a terminal state. Each Expanse job
+   runs at most 800 minutes. When Slurm stops one at that limit (Tapis's
+   condition `SCHEDULER_TIMEOUT`), the site reads how many epochs it
+   finished from the trainer's `train_metrics.csv`, and submits the next
+   job with `--resume_from` the stopped one: the trainer saves a checkpoint
+   every epoch, and the new job copies the stopped job's latest and best
+   checkpoints and resumes from them. A job that finished no epoch stops
+   the training. This is a background thread per training; on restart,
+   `job_manager.resume_interrupted()` re-attaches to anything still
+   `training`/`exporting` in Postgres, and carries on once the job's owner
+   has opened FNAS-LCD again.
 3. **Export.** The finished model (and metrics, if the training container
    emits them) is downloaded from Tapis and uploaded to object storage;
    the job row is marked `completed`.
@@ -80,7 +98,10 @@ that a given id belongs to another user.
   queued, and the service then revokes the link. The job unpacks the
   dataset in its own folder and records who uploaded it.
 - **Training** jobs see every upload, read-only, and are told which one to
-  use.
+  use. They also see every training job's folder, read-only, so that a
+  training can continue from the checkpoints of the job it continues; each
+  training job records who ran it, and a job continues only its own user's
+  training (or an admin's).
 - **Delete.** Deleting an uploaded dataset runs the upload app's delete mode
   with the uploader's token. It deletes only a dataset that the same user
   uploaded.

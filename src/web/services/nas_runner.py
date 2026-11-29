@@ -191,14 +191,51 @@ def _fail(job_id: int, message: str) -> None:
     )
 
 
+def _flops(job: dict, num_classes: int) -> float:
+    """The architecture's FLOPs per image: the search's count or, for an
+    architecture given with the job, the model's own (within 0.5% of it)."""
+    if job.get("search_flops"):
+        return job["search_flops"]
+    from Masternet import MasterNet  # noqa: E402
+
+    model = MasterNet(plainnet_struct=job["structure_str"], num_classes=num_classes, no_create=True)
+    return model.get_FLOPs(224)
+
+
+def _too_long(job_id: int, job: dict, ds_row) -> str | None:
+    """Estimate the training's time on Expanse and record it. Returns why
+    it's refused if that's longer than settings.max_training_days. Datasets
+    uploaded before their images were counted aren't estimated, nor are demo
+    runs (max_iters), which train only a few steps."""
+    from . import training_time
+
+    if not ds_row["train_images"] or job.get("max_iters"):
+        return None
+    try:
+        flops = _flops(job, ds_row["num_classes"])
+    except Exception as e:  # noqa: BLE001
+        return f"Couldn't read the architecture: {e}"
+    hours = training_time.hours(job["epochs"], ds_row["train_images"], flops)
+    _update_status(job_id, estimated_hours=hours)
+    limit = settings.max_training_days * 24
+    if hours <= limit:
+        return None
+    most = training_time.max_epochs(ds_row["train_images"], flops, limit)
+    return (f"Training {job['epochs']:,} epochs would take about {hours / 24:.1f} days on Expanse "
+            f"(a rough estimate), more than the {settings.max_training_days}-day limit for the "
+            f"shared allocation. Choose at most {most:,} epochs.")
+
+
 def _run_remote_training(job_id: int, job: dict, cancel_event: threading.Event) -> str | None:
-    """Submit a training job to Expanse and wait for it. Returns the job UUID,
-    or None if it failed (in which case the job row is already marked failed)
-    or was cancelled.
+    """Train on SDSC Expanse and wait for it. A training that Expanse's time
+    limit stops (settings.tapis_max_minutes per job) continues in a new job,
+    from the checkpoint of its last epoch, until it finishes. Returns the
+    UUID of the job that finished it, or None if it failed (in which case
+    the job row is already marked failed) or was cancelled.
 
     Runs with the submitter's own Tapis login (see user_tokens). If their
-    token expires and they haven't opened FNAS-LCD since, this waits for
-    their next visit, so the job's model is collected once they are back.
+    token expires, no login of theirs is kept, and they haven't opened
+    FNAS-LCD since, this waits for their next visit to go on.
     """
     from . import dataset_service, tapis_service, user_tokens
 
@@ -221,54 +258,75 @@ def _run_remote_training(job_id: int, job: dict, cancel_event: threading.Event) 
 
     uuid = job.get("tapis_job_uuid")
     if not uuid:
-        problem = dataset_service.training_problem(ds_row, submitted_by)
+        problem = (dataset_service.training_problem(ds_row, submitted_by)
+                   or _too_long(job_id, job, ds_row))
         if problem:
             _fail(job_id, problem)
             return None
-        token = user_tokens.wait_for(submitted_by, cancel_event)
-        if token is None:
-            return None  # cancelled meanwhile
-        try:
-            uuid = tapis_service.submit_training(
-                token,
-                submitted_by=submitted_by,
-                name=f"fnas-lcd-{_safe_filename_part(submitted_by)}-job-{job_id}",
-                structure_str=job["structure_str"],
-                num_classes=ds_row["num_classes"],
-                remote_dataset_path=ds_row["remote_path"],
-                epochs=job["epochs"],
-                max_iters=job["max_iters"],
-                batch_size=job["batch_size"],
-                workers=job["workers"],
-                lr=job["lr"],
-                warmup=job["warmup"],
-            )
-        except Exception as e:  # noqa: BLE001
-            _fail(job_id, f"Training submission failed: {e}")
-            return None
-        _update_status(job_id, tapis_job_uuid=uuid)
 
-    try:
-        state = tapis_service.watch(uuid, submitted_by, stop=cancel_event)
-    except Exception as e:  # noqa: BLE001
-        _fail(job_id, f"Lost contact with the training job {uuid}: {e}")
-        return None
-
-    if state is None:  # cancelled (job_manager.cancel): stop the job on Expanse too
-        token = user_tokens.current(submitted_by)
-        if token:
+    part = job.get("train_part") or 1  # which Expanse job of the training
+    resume_from = None
+    while True:
+        if not uuid:
+            token = user_tokens.wait_for(submitted_by, cancel_event)
+            if token is None:
+                return None  # cancelled meanwhile
             try:
-                tapis_service.cancel(token, uuid)
-            except Exception:  # noqa: BLE001
-                pass
-        return None
+                uuid = tapis_service.submit_training(
+                    token,
+                    submitted_by=submitted_by,
+                    name=f"fnas-lcd-{_safe_filename_part(submitted_by)}-job-{job_id}",
+                    structure_str=job["structure_str"],
+                    num_classes=ds_row["num_classes"],
+                    remote_dataset_path=ds_row["remote_path"],
+                    epochs=job["epochs"],
+                    max_iters=job["max_iters"],
+                    batch_size=job["batch_size"],
+                    workers=job["workers"],
+                    lr=job["lr"],
+                    warmup=job["warmup"],
+                    resume_from=resume_from,
+                )
+            except Exception as e:  # noqa: BLE001
+                _fail(job_id, f"Training submission failed: {e}")
+                return None
+            _update_status(job_id, tapis_job_uuid=uuid, train_part=part)
 
-    if state != "FINISHED":
+        try:
+            state = tapis_service.watch(uuid, submitted_by, stop=cancel_event)
+        except Exception as e:  # noqa: BLE001
+            _fail(job_id, f"Lost contact with the training job {uuid}: {e}")
+            return None
+
+        if state is None:  # cancelled (job_manager.cancel): stop the job on Expanse too
+            token = user_tokens.current(submitted_by)
+            if token:
+                try:
+                    tapis_service.cancel(token, uuid)
+                except Exception:  # noqa: BLE001
+                    pass
+            return None
+
+        if state == "FINISHED":
+            return uuid
+
+        if state == "FAILED" and tapis_service.ended_by_time_limit(uuid, submitted_by):
+            done = tapis_service.epochs_done(uuid, submitted_by)
+            if done is None:
+                _fail(job_id, f"Training stopped: no epoch finished within one Expanse job "
+                              f"({settings.tapis_max_minutes} minutes), so it can't continue "
+                              f"in another job.")
+                return None
+            part += 1
+            _update_status(job_id, epochs_done=done)
+            print(f"Job {job_id}: training continues in Expanse job {part} "
+                  f"({done} of {job['epochs']} epochs done)", flush=True)
+            resume_from, uuid = uuid, None
+            continue
+
         detail = tapis_service.failure_detail(uuid, submitted_by, state)
         _fail(job_id, f"Training job {state}: {detail}")
         return None
-
-    return uuid
 
 
 def execute_job(job_id: int, cancel_event: threading.Event):

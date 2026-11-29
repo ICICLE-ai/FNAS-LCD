@@ -2,7 +2,7 @@
 
 What's needed to run FNAS-LCD as an ICICLE pod, and the current state of
 that deployment. For the system design, see `architecture.md` in this
-folder; for local development, see the main `README.md`.
+folder; for local development, `development.md`.
 
 ## How deployment works
 
@@ -35,11 +35,16 @@ running pod needs:
 
 - Postgres connection info (`POSTGRES_HOST`/`PORT`/`USER`/`PASSWORD`/`DB`)
 - Object storage (`S3_ENDPOINT_URL`/`ACCESS_KEY`/`SECRET_KEY`/`BUCKET`)
-- If remote training is enabled (`TAPIS_ENABLED=1`): no Tapis credentials.
-  Each user's jobs are submitted with their own token, from the
+- If remote training is enabled (`TAPIS_ENABLED=1`): the service's own
+  OAuth client, `TAPIS_CLIENT_ID` (an environment variable) and
+  `TAPIS_CLIENT_KEY` (in the secret map), made with
+  `tapis/register_client.py`; the service doesn't start without them. It
+  uses the client only to keep a user's login while their training runs.
+  Each user's jobs are submitted with their own login, starting from the
   `X-Tapis-Token` cookie the pod's login sets (see `architecture.md`).
-  `PUBLIC_URL` must be the pod's public address, and the pod's networking
-  must let `/upload-links/` through without login (Pods'
+  `PUBLIC_URL` must be the pod's public address, which is also where the
+  client sends users back after login, and the pod's networking must let
+  `/upload-links/` through without login (Pods'
   `tapis_auth_excluded_paths`), because Tapis downloads uploaded datasets
   from temporary links there.
 
@@ -64,13 +69,15 @@ user's own ICICLE login, through the apps in `tapis/`. Every job runs as
 Expanse's shared `harvest` account and is charged to the `uot260`
 allocation, like other ICICLE services' jobs there. Uploaded datasets are
 copied there before they can be trained. Expanse ends a job after 800
-minutes and runs at most 10 of a user's jobs at a time per queue; SDSC
-deletes the datasets 90 days after they're written. The site shows all
-three limits.
+minutes, and a training that needs longer continues in a new job; it runs
+at most 10 of a user's jobs at a time per queue; SDSC deletes the datasets
+90 days after they're written. The site shows these limits.
 
 Training used to run on OSC Pitzer under one shared account. The pod
-still has that setup's settings (`TAPIS_CLIENT_ID`, `TAPIS_CLIENT_KEY`,
-`TAPIS_REFRESH_TOKEN`, `TAPIS_WORK_BASE`); this version ignores them.
+still has that setup's settings: this version ignores `TAPIS_REFRESH_TOKEN`
+and `TAPIS_WORK_BASE`, but reads `TAPIS_CLIENT_ID` and `TAPIS_CLIENT_KEY`
+for its own OAuth client, so those two must hold the client made with
+`tapis/register_client.py`, not the Pitzer setup's.
 
 **The deploy pipeline stops before restarting the pod.** `deploy.yaml`
 uses v2.2.2 of the shared pipeline. Its "Deploy image and verify rollout"

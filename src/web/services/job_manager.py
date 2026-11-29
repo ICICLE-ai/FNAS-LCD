@@ -11,6 +11,10 @@ from typing import Optional
 from ..config import settings
 from ..database import get_db
 from ..models import JobResponse
+from . import user_tokens
+
+# A job's statuses until it has ended.
+IN_PROGRESS = ("pending", "searching", "training", "exporting")
 
 
 class JobManager:
@@ -127,6 +131,15 @@ class JobManager:
             )
         return True
 
+    @staticmethod
+    def has_jobs_in_progress(username: str, besides: Optional[int] = None) -> bool:
+        """Whether any job of the user's, other than `besides`, hasn't ended."""
+        with get_db() as conn:
+            return conn.execute(
+                "SELECT 1 FROM jobs WHERE submitted_by=%s AND status = ANY(%s) AND id <> %s LIMIT 1",
+                (username, list(IN_PROGRESS), besides or 0),
+            ).fetchone() is not None
+
     # ── internal job runner ────────────────────────────────────────────
 
     def resume_interrupted(self) -> int:
@@ -178,6 +191,13 @@ class JobManager:
             with self._lock:
                 self._cancel_events.pop(job_id, None)
                 self._threads.pop(job_id, None)
+            # A user's login is kept only while a job of theirs is in progress.
+            # This one has ended, even if a cancel hasn't recorded that yet.
+            with get_db() as conn:
+                row = conn.execute("SELECT submitted_by FROM jobs WHERE id=%s", (job_id,)).fetchone()
+            user = row and row["submitted_by"]
+            if user and not self.has_jobs_in_progress(user, besides=job_id):
+                user_tokens.forget(user)
 
 
 # Singleton
