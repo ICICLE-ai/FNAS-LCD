@@ -45,7 +45,7 @@ def main() -> None:
         "client_id": CLIENT_ID,
         "callback_url": callback,
         "display_name": "FNAS-LCD",
-        "description": "FNAS-LCD keeps a user's login while their training runs on SDSC Expanse.",
+        "description": "FNAS-LCD keeps a user's login while their training runs.",  # Tapis: at most 70
     })
     if not resp.ok:
         sys.exit(f"Not registered: HTTP {resp.status_code} {resp.text[:300]}")
