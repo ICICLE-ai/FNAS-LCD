@@ -115,12 +115,15 @@ _JOBS_MIGRATION_COLUMNS = {
     "submitted_by": "TEXT",
     # A training longer than one Expanse job continues in new ones: which
     # one it is on (1, 2, ...; tapis_job_uuid is that job's), and how many
-    # epochs were done when the latest one started.
+    # epochs it has done, as last read (nas_runner).
     "train_part": "INTEGER",
     "epochs_done": "INTEGER",
     # The training's estimated time on Expanse (services/training_time.py),
     # in hours; NULL when it couldn't be estimated.
     "estimated_hours": "REAL",
+    # The Tapis state of the training's current Expanse job (QUEUED,
+    # RUNNING, ...), as last seen.
+    "remote_state": "TEXT",
 }
 
 _DATASETS_MIGRATION_COLUMNS = {

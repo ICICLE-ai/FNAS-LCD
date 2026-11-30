@@ -10,6 +10,8 @@
 .progress-step.active { background: #3b82f6; color: white; }
 .progress-step.done { background: #22c55e; color: white; }
 .progress-step.fail { background: #ef4444; color: white; }
+.training-progress { margin-bottom: 16px; font-size: 0.9em; }
+.training-progress progress { display: block; width: 100%; height: 1.2em; margin-bottom: 4px; }
 </style>
 {% endblock %}
 
@@ -21,6 +23,17 @@
     'completed': 'available for download',
     'failed': 'failed',
     'cancelled': 'cancelled',
+} %}
+{# The Tapis states of a training's Expanse job while it is under way. #}
+{% set remote_labels = {
+    'PENDING': 'starting',
+    'PROCESSING_INPUTS': 'starting',
+    'STAGING_INPUTS': 'starting',
+    'STAGING_JOB': 'starting',
+    'SUBMITTING_JOB': 'starting',
+    'QUEUED': "waiting in Expanse's queue",
+    'RUNNING': 'running',
+    'ARCHIVING': 'finishing',
 } %}
 
 {% block content %}
@@ -40,6 +53,15 @@
         {{ status_labels.get(s, s) }}
     </div>
     {% endfor %}
+</div>
+{% endif %}
+
+{% if tapis_enabled and job.status == 'training' %}
+{% set done = job.epochs_done or 0 %}
+<div class="training-progress">
+    <progress max="{{ job.epochs }}" value="{{ done }}" aria-label="Epochs trained"></progress>
+    {{ done }} of {{ job.epochs }} epochs ({{ (100 * done / job.epochs)|int }}%)
+    {%- if job.remote_state in remote_labels %} · Expanse job {{ job.train_part or 1 }}: {{ remote_labels[job.remote_state] }}{% endif %}
 </div>
 {% endif %}
 
@@ -67,9 +89,6 @@
         <tr><th>Estimated training time</th><td>
             {% if job.estimated_hours < 1 %}under an hour{% elif job.estimated_hours < 48 %}about {{ hours }} hour{{ 's' if hours != 1 }}{% else %}about {{ (job.estimated_hours / 24)|round|int }} days{% endif %}
             on Expanse, not counting queue waits</td></tr>
-        {% endif %}
-        {% if job.status == 'training' and job.train_part and job.train_part > 1 %}
-        <tr><th>Progress</th><td>{{ job.epochs_done }} of {{ job.epochs }} epochs done; now in Expanse job {{ job.train_part }}</td></tr>
         {% endif %}
         {% if job.structure_str %}
         <tr><th>Architecture</th><td><code style="word-break:break-all;">{{ job.structure_str }}</code></td></tr>
@@ -112,8 +131,9 @@ next job starts when you next open FNAS-LCD.</p>
     fetch('/api/jobs/{{ job.id }}/status')
         .then(r => r.json())
         .then(data => {
-            if (data.status !== '{{ job.status }}') {
-                // State changed — reload the page
+            if (data.status !== '{{ job.status }}' || data.epochs_done !== {{ job.epochs_done|tojson }}
+                    || data.remote_state !== {{ job.remote_state|tojson }}) {
+                // State or progress changed — reload the page
                 location.reload();
                 return;
             }

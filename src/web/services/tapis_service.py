@@ -345,10 +345,12 @@ _MAX_STATUS_FAILURES = 5
 
 
 def watch(uuid: str, username: str, done: Callable[[str], bool] = TERMINAL_STATES.__contains__,
-          stop: Optional[threading.Event] = None) -> Optional[str]:
+          stop: Optional[threading.Event] = None,
+          on_state: Optional[Callable[[str], None]] = None) -> Optional[str]:
     """Check a job's state with its owner's newest token until `done(state)`,
-    and return that state. Queue waits can be long, so this has no timeout of
-    its own -- the job's own time limit bounds it.
+    and return that state; `on_state(state)`, if given, is called after each
+    check. Queue waits can be long, so this has no timeout of its own -- the
+    job's own time limit bounds it.
 
     When the owner's token has expired, this waits for them to open
     FNAS-LCD again (user_tokens.wait_for), and while Tapis can't answer, for
@@ -367,6 +369,8 @@ def watch(uuid: str, username: str, done: Callable[[str], bool] = TERMINAL_STATE
             if failures >= _MAX_STATUS_FAILURES:
                 raise
             state = None
+        if state is not None and on_state is not None:
+            on_state(state)
         if state is not None and done(state):
             return state
         if stop.wait(settings.tapis_poll_seconds):
@@ -383,8 +387,8 @@ def _output_names(token: str, uuid: str) -> list[str]:
     return [getattr(f, "name", str(f)) for f in listing]
 
 
-def _download(token: str, uuid: str, name: str) -> bytes:
-    data = _call("getJobOutputDownload", token, jobUuid=uuid, outputPath=name)
+def _download(token: str, uuid: str, name: str, **options) -> bytes:
+    data = _call("getJobOutputDownload", token, jobUuid=uuid, outputPath=name, **options)
     return data.encode() if isinstance(data, str) else data
 
 
@@ -409,16 +413,31 @@ def download_output(token: str, uuid: str, name: str) -> Optional[bytes]:
         return None
 
 
+def _epochs_from(data: Optional[bytes]) -> Optional[int]:
+    """How many epochs a training has done, from the trainer's EPOCHS_FILE
+    of one Expanse job: up to the last epoch it lists. None if it lists none."""
+    lines = (data or b"").decode(errors="replace").strip().splitlines()[1:]  # after the header
+    try:
+        return int(lines[-1].split(",")[0]) + 1 if lines else None  # epochs count from 0
+    except ValueError:
+        return None
+
+
 def epochs_done(uuid: str, username: str, stop: Optional[threading.Event] = None) -> Optional[int]:
     """How many epochs a training had finished when its Expanse job ended:
     the last epoch in the trainer's EPOCHS_FILE, which lists the epochs that
     job trained (see read_output). None if it trained none, or if `stop` is
     set first."""
-    data = read_output(uuid, username, EPOCHS_FILE, stop)
-    lines = (data or b"").decode(errors="replace").strip().splitlines()[1:]  # after the header
+    return _epochs_from(read_output(uuid, username, EPOCHS_FILE, stop))
+
+
+def epochs_so_far(token: str, uuid: str) -> Optional[int]:
+    """How many epochs a training has done while its Expanse job is still
+    running, from the same file, for the progress shown on the job page.
+    None if that can't be read now, e.g. before the job's first epoch ends."""
     try:
-        return int(lines[-1].split(",")[0]) + 1 if lines else None  # epochs count from 0
-    except ValueError:
+        return _epochs_from(_download(token, uuid, EPOCHS_FILE, allowIfRunning="true"))
+    except Exception:  # noqa: BLE001 - progress only
         return None
 
 

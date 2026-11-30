@@ -98,6 +98,7 @@ def _row_to_job(row) -> JobResponse:
         train_part=row.get("train_part"),
         epochs_done=row.get("epochs_done"),
         estimated_hours=row.get("estimated_hours"),
+        remote_state=row.get("remote_state"),
     )
 
 
@@ -370,6 +371,7 @@ def get_job_status(job_id: int, session: dict = Depends(get_session)):
     return JobStatusResponse(
         id=row["id"], status=row["status"],
         best_val_acc=row["best_val_acc"], error_message=row["error_message"],
+        epochs_done=row.get("epochs_done"), remote_state=row.get("remote_state"),
     )
 
 

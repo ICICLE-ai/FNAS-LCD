@@ -124,6 +124,8 @@ class JobResponse(BaseModel):
     train_part: Optional[int] = None
     epochs_done: Optional[int] = None
     estimated_hours: Optional[float] = None
+    # The Tapis state of the training's current Expanse job, as last seen.
+    remote_state: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -138,6 +140,9 @@ class JobStatusResponse(BaseModel):
     status: str
     best_val_acc: Optional[float] = None
     error_message: Optional[str] = None
+    # A training's progress (see JobResponse), for the job page to show.
+    epochs_done: Optional[int] = None
+    remote_state: Optional[str] = None
 
 
 # ── generic ────────────────────────────────────────────────────────────────

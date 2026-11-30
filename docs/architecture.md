@@ -71,8 +71,10 @@ its OAuth client, used to keep a user's login while their training runs.
    training time (`training_time.py`) and refuses a training expected to
    take longer than `MAX_TRAINING_DAYS`. It then submits a job with the
    user's login via `tapis_service.submit_training()`, and polls
-   (`TAPIS_POLL_SECONDS`) until it reaches a terminal state. Each Expanse job
-   runs at most 800 minutes. When Slurm stops one at that limit (Tapis's
+   (`TAPIS_POLL_SECONDS`) until it reaches a terminal state. While a job
+   runs, the site also reads how many epochs it has done every 5 minutes,
+   for the progress bar on the job page. Each Expanse job runs at most 800
+   minutes. When Slurm stops one at that limit (Tapis's
    condition `SCHEDULER_TIMEOUT`), the site reads how many epochs it
    finished from the trainer's `train_metrics.csv`, and submits the next
    job with `--resume_from` the stopped one: the trainer saves a checkpoint

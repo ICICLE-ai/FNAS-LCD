@@ -222,6 +222,40 @@ def _too_long(job_id: int, job: dict, ds_row) -> str | None:
             f"shared allocation. Choose at most {most:,} epochs.")
 
 
+# How often to read how many epochs a running training job has done, for the
+# progress bar on the job page.
+_PROGRESS_SECONDS = 300
+
+
+def _progress_recorder(job_id: int, uuid: str, username: str, epochs_done: int | None):
+    """For the progress bar on the job page: a callback for
+    tapis_service.watch (on_state) that records the state of the training's
+    Expanse job `uuid` when it changes and, while the job runs, how many
+    epochs the training has done, read every _PROGRESS_SECONDS. Best effort:
+    what fails is tried again later, and never stops the training."""
+    from . import tapis_service, user_tokens
+
+    last_state, next_read = None, 0.0
+
+    def record(state: str) -> None:
+        nonlocal last_state, next_read, epochs_done
+        try:
+            if state != last_state:
+                _update_status(job_id, remote_state=state)
+                last_state = state
+            if state == "RUNNING" and time.time() >= next_read:
+                next_read = time.time() + _PROGRESS_SECONDS
+                token = user_tokens.current(username)
+                done = tapis_service.epochs_so_far(token, uuid) if token else None
+                if done is not None and done > (epochs_done or 0):
+                    _update_status(job_id, epochs_done=done)
+                    epochs_done = done
+        except Exception:  # noqa: BLE001 - progress only
+            pass
+
+    return record
+
+
 def _run_remote_training(job_id: int, job: dict, cancel_event: threading.Event) -> str | None:
     """Train on SDSC Expanse and wait for it. A training that Expanse's time
     limit stops (settings.tapis_max_minutes per job) continues in a new job,
@@ -261,6 +295,7 @@ def _run_remote_training(job_id: int, job: dict, cancel_event: threading.Event) 
             return None
 
     part = job.get("train_part") or 1  # which Expanse job of the training
+    done = job.get("epochs_done")      # how many epochs it has done, as last read
     resume_from = None
     while True:
         if not uuid:
@@ -289,7 +324,8 @@ def _run_remote_training(job_id: int, job: dict, cancel_event: threading.Event) 
             _update_status(job_id, tapis_job_uuid=uuid, train_part=part)
 
         try:
-            state = tapis_service.watch(uuid, submitted_by, stop=cancel_event)
+            state = tapis_service.watch(uuid, submitted_by, stop=cancel_event,
+                                        on_state=_progress_recorder(job_id, uuid, submitted_by, done))
         except Exception as e:  # noqa: BLE001
             _fail(job_id, f"Lost contact with the training job {uuid}: {e}")
             return None
