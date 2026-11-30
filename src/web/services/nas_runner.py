@@ -126,10 +126,11 @@ def _load_job(job_id: int) -> dict | None:
         conn.close()
 
 
-def _fetch_trained_model(token: str, uuid: str, structure_str: str, num_classes: int,
+def _fetch_trained_model(username: str, uuid: str, structure_str: str, num_classes: int,
                          save_dir: Path, output_path: Path) -> float | None:
-    """Retrieve the trained model from a finished Tapis job, with the token
-    of the user who submitted it.
+    """Retrieve the trained model from a finished Tapis job, with the newest
+    token of the user who submitted it, waiting out Tapis outages
+    (tapis_service.read_output).
 
     Prefers a TorchScript model exported by the training job itself, which
     needs nothing from us. Container builds without that support return only a
@@ -142,19 +143,14 @@ def _fetch_trained_model(token: str, uuid: str, structure_str: str, num_classes:
 
     from . import tapis_service
 
-    available = tapis_service.list_outputs(token, uuid)
-
     # Preferred: the job exported a ready-to-serve model.
-    if tapis_service.MODEL_FILE in available:
-        data = tapis_service.download_output(token, uuid, tapis_service.MODEL_FILE)
-        if data:
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_bytes(data)
-        else:
-            raise RuntimeError(f"could not download {tapis_service.MODEL_FILE}")
+    data = tapis_service.read_output(uuid, username, tapis_service.MODEL_FILE)
+    if data:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(data)
     else:
         # Fallback: raw checkpoint -> rebuild + trace locally.
-        data = tapis_service.download_output(token, uuid, tapis_service.CHECKPOINT_FILE)
+        data = tapis_service.read_output(uuid, username, tapis_service.CHECKPOINT_FILE)
         if not data:
             raise RuntimeError(
                 f"training job {uuid} produced neither {tapis_service.MODEL_FILE} "
@@ -170,7 +166,7 @@ def _fetch_trained_model(token: str, uuid: str, structure_str: str, num_classes:
         )
 
     # Metrics are optional: older training containers do not emit them.
-    metrics = tapis_service.download_output(token, uuid, tapis_service.METRICS_FILE)
+    metrics = tapis_service.read_output(uuid, username, tapis_service.METRICS_FILE)
     if not metrics:
         return None
     try:
@@ -310,8 +306,14 @@ def _run_remote_training(job_id: int, job: dict, cancel_event: threading.Event) 
         if state == "FINISHED":
             return uuid
 
-        if state == "FAILED" and tapis_service.ended_by_time_limit(uuid, submitted_by):
-            done = tapis_service.epochs_done(uuid, submitted_by)
+        if state == "FAILED" and tapis_service.ended_by_time_limit(uuid, submitted_by, cancel_event):
+            try:
+                done = tapis_service.epochs_done(uuid, submitted_by, cancel_event)
+            except Exception as e:  # noqa: BLE001
+                _fail(job_id, f"Couldn't read how far the training job {uuid} got: {e}")
+                return None
+            if cancel_event.is_set():
+                return None
             if done is None:
                 _fail(job_id, f"Training stopped: no epoch finished within one Expanse job "
                               f"({settings.tapis_max_minutes} minutes), so it can't continue "
@@ -324,6 +326,8 @@ def _run_remote_training(job_id: int, job: dict, cancel_event: threading.Event) 
             resume_from, uuid = uuid, None
             continue
 
+        if cancel_event.is_set():  # cancelled while asking how the job ended
+            return None
         detail = tapis_service.failure_detail(uuid, submitted_by, state)
         _fail(job_id, f"Training job {state}: {detail}")
         return None
@@ -447,9 +451,8 @@ def execute_job(job_id: int, cancel_event: threading.Event):
     best_val_acc = None
     try:
         if tapis_uuid is not None:
-            from . import user_tokens
             best_val_acc = _fetch_trained_model(
-                user_tokens.wait_for(job.get("submitted_by")), tapis_uuid, structure_str, num_classes,
+                job.get("submitted_by"), tapis_uuid, structure_str, num_classes,
                 save_dir, local_output_path,
             )
         else:

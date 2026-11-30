@@ -48,9 +48,13 @@ its OAuth client, used to keep a user's login while their training runs.
   refresh token, which it trades for a new access token whenever the user's
   has expired. The site checks that the login is the logged-in user's, keeps
   it in memory only, and forgets it when the user's last job in progress
-  ends, when renewing it fails, or on a restart. Without one, tracking
-  pauses until the user opens FNAS-LCD again; the job itself keeps running
-  on Expanse meanwhile.
+  ends, when Tapis refuses to renew it, or on a restart. Without one,
+  tracking pauses until the user opens FNAS-LCD again; the job itself keeps
+  running on Expanse meanwhile. When Tapis doesn't answer or fails itself,
+  as in an outage, the site keeps checking on the job and reading its files
+  until Tapis answers again, rather than giving up on the training, and
+  tries to renew the login a few more times over about two hours before
+  forgetting it.
 - **The apps.** Jobs run through two Tapis apps (`tapis/`), owned by one
   ICICLE account and shared with every ICICLE user. Each app fixes the
   system, job folders, queue, allocation and container options. Because the

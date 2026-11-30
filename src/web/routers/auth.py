@@ -11,6 +11,7 @@ job in progress.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 from urllib.parse import urlencode
 
@@ -22,6 +23,21 @@ from ..deps import AuthRequired, get_session
 
 router = APIRouter(prefix="/auth/tapis")
 CALLBACK = "/auth/tapis/callback"
+
+
+class _HideLoginCodes(logging.Filter):
+    """Logs requests to CALLBACK without their query string: the one-time
+    code Tapis sends there doesn't belong in the server's access log."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # uvicorn's access log arguments: client, method, path?query, ...
+        args = record.args
+        if isinstance(args, tuple) and len(args) > 2 and str(args[2]).startswith(CALLBACK + "?"):
+            record.args = args[:2] + (CALLBACK,) + args[3:]
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_HideLoginCodes())
 
 
 def _redirect_uri() -> str:

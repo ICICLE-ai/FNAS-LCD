@@ -12,7 +12,9 @@ Expanse jobs. So a user can let the service keep their login
 (routers/auth.py): a refresh token of the service's own OAuth client, which
 current() trades for a new access token when theirs has expired. It is kept
 only while the user has a job in progress (job_manager forgets it once their
-last one ends), and is forgotten if renewing it fails.
+last one ends), and is forgotten if Tapis refuses to renew it. While Tapis
+can't answer, e.g. in an outage, it is kept and tried again a few times, at
+growing intervals (_RENEW_RETRY_MINUTES), before it is forgotten too.
 
 Nothing is written to disk. When a user's token has expired, no login of
 theirs is kept and they haven't opened a page since, that work waits
@@ -32,11 +34,16 @@ from typing import Optional
 # A token this close to expiring isn't handed out: a call made with it could
 # fail halfway, e.g. while waiting for Tapis to answer.
 _MIN_REMAINING_SECONDS = 120
+# When Tapis can't renew a kept login for now (e.g. in an outage), the minutes
+# to wait before each next try: a few tries soon, then a couple much later.
+# If the last one fails too, the login is forgotten.
+_RENEW_RETRY_MINUTES = (5, 5, 5, 60, 60)
 
 # username -> (token, expiry in epoch seconds)
 _tokens: dict[str, tuple[str, float]] = {}
-# username -> (refresh token, expiry in epoch seconds): the kept logins
-_kept: dict[str, tuple[str, float]] = {}
+# username -> (refresh token, expiry, earliest next try, failed tries in a
+# row), times in epoch seconds: the kept logins
+_kept: dict[str, tuple[str, float, float, int]] = {}
 _changed = threading.Condition()
 # Renewing a kept login replaces its refresh token, so one renewal at a time.
 _renewing = threading.Lock()
@@ -68,7 +75,7 @@ def keep(username: str, refresh_token: str, expires_in: Optional[float]) -> None
     """Keep a login the user allowed the service to keep (routers/auth.py)."""
     expires_at = time.time() + expires_in if expires_in else float("inf")
     with _changed:
-        _kept[username] = (refresh_token, expires_at)
+        _kept[username] = (refresh_token, expires_at, 0.0, 0)
 
 
 def is_kept(username: Optional[str]) -> bool:
@@ -99,23 +106,36 @@ def _valid(username: str) -> Optional[str]:
 
 def _renew(username: str) -> Optional[str]:
     """A new token from the user's kept login. None if they have none, or if
-    renewing it fails; it is then forgotten."""
+    renewing it fails: if Tapis couldn't answer, it is tried again later, as
+    _RENEW_RETRY_MINUTES says; otherwise it is forgotten."""
     with _renewing:
         token = _valid(username)  # renewed by another thread meanwhile?
         if token:
             return token
         with _changed:
             kept = _kept.get(username)
-        if kept is None:
+        if kept is None or time.time() < kept[2]:
             return None
+        refresh_token, expires_at, _, failures = kept
         from . import tapis_service
         try:
-            if kept[1] <= time.time():
-                raise RuntimeError("the kept login has expired")
-            new = tapis_service.renew_login(kept[0])
-        except Exception:  # noqa: BLE001
+            if expires_at <= time.time():
+                raise RuntimeError("it has expired")
+            new = tapis_service.renew_login(refresh_token)
+        except Exception as e:  # noqa: BLE001
+            temporary = tapis_service.is_temporary(e)
+            if temporary and failures < len(_RENEW_RETRY_MINUTES):
+                minutes = _RENEW_RETRY_MINUTES[failures]
+                with _changed:
+                    if _kept.get(username) == kept:  # not replaced meanwhile
+                        _kept[username] = (refresh_token, expires_at, time.time() + 60 * minutes,
+                                           failures + 1)
+                print(f"Couldn't renew the kept ICICLE login of {username} for now ({e}); "
+                      f"trying again in {minutes} minutes", flush=True)
+                return None
             forget(username)
-            print(f"Couldn't renew the kept ICICLE login of {username}; "
+            tries = f"; tried {failures + 1} times" if temporary else ""
+            print(f"Couldn't renew the kept ICICLE login of {username} ({e}{tries}); "
                   "their jobs wait for their next visit", flush=True)
             return None
         token = new["access_token"]

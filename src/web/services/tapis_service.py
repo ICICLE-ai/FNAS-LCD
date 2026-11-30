@@ -11,6 +11,10 @@ which the ICICLE pod gives this service, or a renewal of a login the user let
 the service keep while their training runs (see user_tokens). The service's
 own OAuth client is used only for that keeping and renewing.
 
+When Tapis doesn't answer or fails itself, as in an outage, the calls a
+running job depends on -- its state, how it ended, its files -- wait and try
+again (_until_answered) rather than fail the job.
+
 The jobs run through two apps in tapis/, owned by one ICICLE account and
 shared with all ICICLE users. Each app fixes where and how its jobs run --
 system, folders, allocation, queue, image -- so a request only names the app
@@ -23,7 +27,7 @@ from __future__ import annotations
 import hashlib
 import re
 import threading
-from typing import Callable, Optional
+from typing import Callable, Optional, TypeVar
 
 from ..config import settings
 from . import user_tokens
@@ -91,7 +95,13 @@ def _client_token_request(payload: dict) -> dict:
     resp = requests.post(f"{settings.tapis_base_url}/v3/oauth2/tokens", timeout=30, json={
         **payload, "client_id": settings.tapis_client_id, "client_key": settings.tapis_client_key})
     if resp.status_code >= 400:
-        raise RuntimeError(f"Tapis token request failed ({resp.status_code}): {resp.text[:300]}")
+        # Tapis's error messages can quote the request: hide the secrets in it.
+        text = resp.text
+        for secret in (settings.tapis_client_key, payload.get("refresh_token"), payload.get("code")):
+            if secret:
+                text = text.replace(secret, "<hidden>")
+        raise requests.HTTPError(f"Tapis token request failed ({resp.status_code}): {text[:300]}",
+                                 response=resp)
     result = resp.json()["result"]
     refresh = result.get("refresh_token") or {}
     return {"access_token": result["access_token"]["access_token"],
@@ -137,6 +147,49 @@ def _call(fn_name: str, token: str, **kwargs):
                 _clients.clear()
             _clients[key] = client
     return getattr(client.jobs, fn_name)(**kwargs)
+
+
+def is_temporary(e: BaseException) -> bool:
+    """Whether a failed Tapis call may work if tried again later: Tapis didn't
+    answer, or answered that it failed itself (5xx) or is busy (429), as in an
+    outage. Any other answer is Tapis refusing the request."""
+    import requests
+    from tapipy.errors import BaseTapyException
+
+    response = getattr(e, "response", None)
+    if response is not None:
+        return response.status_code >= 500 or response.status_code == 429
+    # No answer: requests' own errors, or tapipy's wrapping of them.
+    return isinstance(e, requests.RequestException) or (
+        isinstance(e, BaseTapyException) and e.request is not None)
+
+
+T = TypeVar("T")
+
+
+def _until_answered(username: str, call: Callable[[str], T], what: str,
+                    stop: Optional[threading.Event] = None) -> Optional[T]:
+    """call(token) with the user's newest token, tried again every poll
+    interval while it fails temporarily (is_temporary), so that a Tapis
+    outage delays a training instead of failing it. Returns call's result, or
+    None if `stop` is set first. Raises if Tapis refuses the request."""
+    stop = stop or threading.Event()
+    noted = False
+    while True:
+        token = user_tokens.wait_for(username, stop)
+        if token is None:
+            return None
+        try:
+            return call(token)
+        except Exception as e:  # noqa: BLE001
+            if not is_temporary(e):
+                raise
+            if not noted:
+                print(f"Tapis can't {what} for now ({e}); trying again every "
+                      f"{settings.tapis_poll_seconds} s", flush=True)
+                noted = True
+        if stop.wait(settings.tapis_poll_seconds):
+            return None
 
 
 # ── submit ─────────────────────────────────────────────────────────────────
@@ -275,18 +328,19 @@ def cancel(token: str, uuid: str) -> None:
     _call("cancelJob", token, jobUuid=uuid)
 
 
-def ended_by_time_limit(uuid: str, username: str) -> bool:
+def ended_by_time_limit(uuid: str, username: str, stop: Optional[threading.Event] = None) -> bool:
     """Whether Slurm stopped an ended job at its time limit, read with its
-    owner's newest token. False if Tapis can't say: the job then counts as
-    failed for another reason."""
-    token = user_tokens.wait_for(username)
+    owner's newest token. False if Tapis refuses to say, or if `stop` is set
+    first: the job then counts as failed for another reason."""
     try:
-        return getattr(_call("getJob", token, jobUuid=uuid), "condition", None) == "SCHEDULER_TIMEOUT"
+        job = _until_answered(username, lambda token: _call("getJob", token, jobUuid=uuid),
+                              f"say how job {uuid} ended", stop)
     except Exception:  # noqa: BLE001
         return False
+    return getattr(job, "condition", None) == "SCHEDULER_TIMEOUT"
 
 
-# Consecutive failed status checks after which a job counts as lost.
+# Refusals in a row (e.g. the job doesn't exist) after which a job counts as lost.
 _MAX_STATUS_FAILURES = 5
 
 
@@ -297,17 +351,16 @@ def watch(uuid: str, username: str, done: Callable[[str], bool] = TERMINAL_STATE
     its own -- the job's own time limit bounds it.
 
     When the owner's token has expired, this waits for them to open
-    FNAS-LCD again (user_tokens.wait_for). Returns None if `stop` is set
-    first. Raises if Tapis can't be reached several times in a row.
+    FNAS-LCD again (user_tokens.wait_for), and while Tapis can't answer, for
+    it to answer again (_until_answered). Returns None if `stop` is set
+    first. Raises if Tapis refuses several times in a row.
     """
     stop = stop or threading.Event()
     failures = 0
     while True:
-        token = user_tokens.wait_for(username, stop)
-        if token is None:
-            return None
         try:
-            state = get_status(token, uuid)
+            state = _until_answered(username, lambda token: get_status(token, uuid),
+                                    f"say how job {uuid} is doing", stop)
             failures = 0
         except Exception:  # noqa: BLE001
             failures += 1
@@ -322,33 +375,46 @@ def watch(uuid: str, username: str, done: Callable[[str], bool] = TERMINAL_STATE
 
 # ── outputs ────────────────────────────────────────────────────────────────
 
-def list_outputs(token: str, uuid: str) -> list[str]:
-    """Names of files in the job's output directory (empty on failure)."""
-    try:
-        # The API path is /output/list/{outputPath} and outputPath must end
-        # with '/'; it is relative to the job's output directory.
-        listing = _call("getJobOutputList", token, jobUuid=uuid, outputPath="/")
-    except Exception:  # noqa: BLE001
-        return []
+def _output_names(token: str, uuid: str) -> list[str]:
+    """Names of the files in a job's output folder."""
+    # The API path is /output/list/{outputPath} and outputPath must end
+    # with '/'; it is relative to the job's output directory.
+    listing = _call("getJobOutputList", token, jobUuid=uuid, outputPath="/")
     return [getattr(f, "name", str(f)) for f in listing]
 
 
+def _download(token: str, uuid: str, name: str) -> bytes:
+    data = _call("getJobOutputDownload", token, jobUuid=uuid, outputPath=name)
+    return data.encode() if isinstance(data, str) else data
+
+
+def read_output(uuid: str, username: str, name: str,
+                stop: Optional[threading.Event] = None) -> Optional[bytes]:
+    """A file from an ended job's output folder, read with its owner's newest
+    token. None if the job left no such file, as a listing of the folder
+    shows, or if `stop` is set first. While Tapis can't read the folder, e.g.
+    during an outage of its Files service, this waits (_until_answered)."""
+    def read(token: str) -> Optional[bytes]:
+        if name not in _output_names(token, uuid):
+            return None
+        return _download(token, uuid, name)
+    return _until_answered(username, read, f"read {name} of job {uuid}", stop)
+
+
 def download_output(token: str, uuid: str, name: str) -> Optional[bytes]:
-    """Fetch one output file. Returns None if it is absent or unreadable."""
+    """Fetch one output file for diagnostics: None if it is absent or unreadable."""
     try:
-        data = _call("getJobOutputDownload", token, jobUuid=uuid, outputPath=name)
+        return _download(token, uuid, name)
     except Exception:  # noqa: BLE001
         return None
-    if isinstance(data, str):
-        data = data.encode()
-    return data
 
 
-def epochs_done(uuid: str, username: str) -> Optional[int]:
+def epochs_done(uuid: str, username: str, stop: Optional[threading.Event] = None) -> Optional[int]:
     """How many epochs a training had finished when its Expanse job ended:
     the last epoch in the trainer's EPOCHS_FILE, which lists the epochs that
-    job trained. None if it trained none (or the file can't be read)."""
-    data = download_output(user_tokens.wait_for(username), uuid, EPOCHS_FILE)
+    job trained (see read_output). None if it trained none, or if `stop` is
+    set first."""
+    data = read_output(uuid, username, EPOCHS_FILE, stop)
     lines = (data or b"").decode(errors="replace").strip().splitlines()[1:]  # after the header
     try:
         return int(lines[-1].split(",")[0]) + 1 if lines else None  # epochs count from 0
