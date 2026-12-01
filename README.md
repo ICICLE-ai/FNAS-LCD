@@ -144,8 +144,8 @@ Classes are numbered in the alphabetical order of their folder names.
 ## How long training takes
 
 It depends on the dataset's size, the architecture (a larger budget means a slower model) and
-the epochs. For example, 100 epochs on 488,000 images with a 17 ms Jetson budget take about 3
-days (about 44 minutes per epoch, over 6 Expanse jobs), plus queue waits of minutes to hours.
+the epochs. For example, 100 epochs on 488,000 images with a 17 ms Jetson budget take about 2.5
+days (about 35 minutes per epoch, over 5 Expanse jobs), plus queue waits of minutes to hours.
 
 ## Your login
 
