@@ -225,6 +225,10 @@ def _too_long(job_id: int, job: dict, ds_row) -> str | None:
 # How often to read how many epochs a running training job has done, for the
 # progress bar on the job page.
 _PROGRESS_SECONDS = 300
+# When an Expanse job of a training never started (e.g. Expanse's scheduler
+# refused it), the minutes to wait before each new try, as for renewing a kept
+# login (user_tokens). If the last try doesn't start either, the training fails.
+_START_RETRY_MINUTES = (5, 5, 5, 60, 60)
 
 
 def _progress_recorder(job_id: int, uuid: str, username: str, epochs_done: int | None):
@@ -259,9 +263,11 @@ def _progress_recorder(job_id: int, uuid: str, username: str, epochs_done: int |
 def _run_remote_training(job_id: int, job: dict, cancel_event: threading.Event) -> str | None:
     """Train on SDSC Expanse and wait for it. A training that Expanse's time
     limit stops (settings.tapis_max_minutes per job) continues in a new job,
-    from the checkpoint of its last epoch, until it finishes. Returns the
-    UUID of the job that finished it, or None if it failed (in which case
-    the job row is already marked failed) or was cancelled.
+    from the checkpoint of its last epoch, until it finishes. An Expanse job
+    that never starts, as when Expanse's scheduler refuses it, is sent again
+    a few times (_START_RETRY_MINUTES). Returns the UUID of the job that
+    finished it, or None if it failed (in which case the job row is already
+    marked failed) or was cancelled.
 
     Runs with the submitter's own Tapis login (see user_tokens). If their
     token expires, no login of theirs is kept, and they haven't opened
@@ -297,6 +303,7 @@ def _run_remote_training(job_id: int, job: dict, cancel_event: threading.Event) 
     part = job.get("train_part") or 1  # which Expanse job of the training
     done = job.get("epochs_done")      # how many epochs it has done, as last read
     resume_from = None
+    tries = 0                          # new tries of this Expanse job that never started
     while True:
         if not uuid:
             token = user_tokens.wait_for(submitted_by, cancel_event)
@@ -342,7 +349,8 @@ def _run_remote_training(job_id: int, job: dict, cancel_event: threading.Event) 
         if state == "FINISHED":
             return uuid
 
-        if state == "FAILED" and tapis_service.ended_by_time_limit(uuid, submitted_by, cancel_event):
+        ending = tapis_service.ending(uuid, submitted_by, cancel_event) if state == "FAILED" else None
+        if ending == tapis_service.TIME_LIMIT:
             try:
                 done = tapis_service.epochs_done(uuid, submitted_by, cancel_event)
             except Exception as e:  # noqa: BLE001
@@ -356,10 +364,25 @@ def _run_remote_training(job_id: int, job: dict, cancel_event: threading.Event) 
                               f"in another job.")
                 return None
             part += 1
+            tries = 0
             _update_status(job_id, epochs_done=done)
             print(f"Job {job_id}: training continues in Expanse job {part} "
                   f"({done} of {job['epochs']} epochs done)", flush=True)
             resume_from, uuid = uuid, None
+            continue
+
+        if ending == tapis_service.NOT_STARTED and tries < len(_START_RETRY_MINUTES):
+            minutes = _START_RETRY_MINUTES[tries]
+            tries += 1
+            print(f"Job {job_id}: Expanse job {part} couldn't start; trying again in "
+                  f"{minutes} minutes", flush=True)
+            if resume_from:
+                # Meanwhile, point at the job it continues, so that a restart
+                # continues from that job's checkpoints too.
+                _update_status(job_id, tapis_job_uuid=resume_from, train_part=part - 1)
+            if cancel_event.wait(minutes * 60):
+                return None  # cancelled meanwhile
+            uuid = None
             continue
 
         if cancel_event.is_set():  # cancelled while asking how the job ended

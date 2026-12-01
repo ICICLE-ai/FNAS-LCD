@@ -80,8 +80,10 @@ its OAuth client, used to keep a user's login while their training runs.
    job with `--resume_from` the stopped one: the trainer saves a checkpoint
    every epoch, and the new job copies the stopped job's latest and best
    checkpoints and resumes from them. A job that finished no epoch stops
-   the training. This is a background thread per training; on restart,
-   `job_manager.resume_interrupted()` re-attaches to anything still
+   the training. An Expanse job that never starts, as when Expanse's
+   scheduler refuses it, is sent again after 5, 5, 5, 60 and 60 minutes
+   before the training fails. This is a background thread per training; on
+   restart, `job_manager.resume_interrupted()` re-attaches to anything still
    `training`/`exporting` in Postgres, and carries on once the job's owner
    has opened FNAS-LCD again.
 3. **Export.** The finished model (and metrics, if the training container

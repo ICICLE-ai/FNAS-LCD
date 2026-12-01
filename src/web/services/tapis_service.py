@@ -331,16 +331,29 @@ def cancel(token: str, uuid: str) -> None:
     _call("cancelJob", token, jobUuid=uuid)
 
 
-def ended_by_time_limit(uuid: str, username: str, stop: Optional[threading.Event] = None) -> bool:
-    """Whether Slurm stopped an ended job at its time limit, read with its
-    owner's newest token. False if Tapis refuses to say, or if `stop` is set
-    first: the job then counts as failed for another reason."""
+# How a job ended without finishing (ending).
+TIME_LIMIT = "time limit"    # Slurm stopped it at its time limit
+NOT_STARTED = "not started"  # it never reached Slurm, e.g. Expanse refused it
+
+
+def ending(uuid: str, username: str, stop: Optional[threading.Event] = None) -> Optional[str]:
+    """How a job that ended without finishing ended, read with its owner's
+    newest token: TIME_LIMIT if Slurm stopped it at its time limit, or
+    NOT_STARTED if Tapis never got a Slurm job id for it, as when Expanse's
+    scheduler refuses a job. None for any other ending, or if Tapis refuses
+    to say, or if `stop` is set first."""
     try:
         job = _until_answered(username, lambda token: _call("getJob", token, jobUuid=uuid),
                               f"say how job {uuid} ended", stop)
     except Exception:  # noqa: BLE001
-        return False
-    return getattr(job, "condition", None) == "SCHEDULER_TIMEOUT"
+        return None
+    if job is None:
+        return None
+    if getattr(job, "condition", None) == "SCHEDULER_TIMEOUT":
+        return TIME_LIMIT
+    if not getattr(job, "remoteJobId", None):
+        return NOT_STARTED
+    return None
 
 
 # Refusals in a row (e.g. the job doesn't exist) after which a job counts as lost.
