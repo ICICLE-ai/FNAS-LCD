@@ -45,7 +45,7 @@ LOG_FILE = "tapisjob.out"
 EPOCHS_FILE = "train_metrics.csv"            # a line per epoch trained in that job
 
 # Where the upload app keeps each upload: a folder per upload job, named after
-# the job, holding the unpacked dataset (tapis/fnas-lcd-expanse-upload-*.json).
+# the job, holding the dataset's archive (tapis/fnas-lcd-expanse-upload-*.json).
 # On expanse-tapis-static, Tapis paths start at harvest's scratch space.
 EXPANSE_ROOT = "/expanse/lustre/scratch/harvest/temp_project"
 UPLOADS_DIR = f"{EXPANSE_ROOT}/jobs/fnas-lcd/uploads"
@@ -58,7 +58,10 @@ class TapisNotConfigured(RuntimeError):
 
 
 def dataset_path(upload_job_uuid: str) -> str:
-    """Where the upload job with this id left its dataset on Expanse."""
+    """The path the site records for the dataset of the upload job with this
+    id (datasets.remote_path): that job's dataset/ folder, where uploads used
+    to be unpacked. Uploads now keep dataset.tar, which each training job
+    unpacks (src/training/expanse_job.py)."""
     return f"{UPLOADS_DIR}/{upload_job_uuid}/dataset"
 
 
@@ -284,8 +287,8 @@ def submit_training(token: str, **kwargs) -> str:
 def submit_upload(token: str, *, source_url: str, name: str,
                   uploaded_by: Optional[str] = None) -> str:
     """Submit the job that copies one dataset archive onto Expanse: Tapis
-    downloads it from `source_url` into the job's folder, and the job unpacks
-    it there. Returns the job UUID, which then names the dataset's folder."""
+    downloads it from `source_url` into the job's folder, where the job keeps
+    it. Returns the job UUID, which then names the dataset's folder."""
     return _call("submitJob", token, **{
         "name": name,
         "appId": settings.tapis_upload_app_id,

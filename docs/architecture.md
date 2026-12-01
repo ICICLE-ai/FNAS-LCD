@@ -101,13 +101,15 @@ that a given id belongs to another user.
   temporary link that the pod serves without login
   (`/upload-links/<secret>`, `src/web/services/upload_links.py`). Tapis
   downloads the archive from it into the job's folder before the job is
-  queued, and the service then revokes the link. The job unpacks the
-  dataset in its own folder and records who uploaded it.
+  queued, and the service then revokes the link. The job keeps the
+  archive in its own folder and records who uploaded it.
 - **Training** jobs see every upload, read-only, and are told which one to
-  use. They also see every training job's folder, read-only, so that a
-  training can continue from the checkpoints of the job it continues; each
-  training job records who ran it, and a job continues only its own user's
-  training (or an admin's).
+  use. Each unpacks its dataset onto its GPU node's own disk first and
+  trains from there, because reading many small image files from Expanse's
+  shared disk can be several times slower. They also see every training
+  job's folder, read-only, so that a training can continue from the
+  checkpoints of the job it continues; each training job records who ran
+  it, and a job continues only its own user's training (or an admin's).
 - **Delete.** Deleting an uploaded dataset runs the upload app's delete mode
   with the uploader's token. It deletes only a dataset that the same user
   uploaded.

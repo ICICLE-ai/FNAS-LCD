@@ -8,9 +8,9 @@ jobs' (one V100, 12 cores), with the search page's training settings:
   - the GPU's training speed for the search's picks at several budgets,
     which falls close to a straight line in their FLOPs (SECONDS_PER_IMAGE);
   - how fast the 4 processes training uses load and augment images
-    (LOADER_IMAGES_PER_SECOND), which training can't outrun;
-  - reading the images from Expanse's shared disk, which slowed a real
-    100-epoch training by a little more (SHARED_DISK).
+    (LOADER_IMAGES_PER_SECOND), which training can't outrun.
+Training reads the images from the node's own disk, as measured: each
+Expanse job first unpacks its dataset there (src/training/expanse_job.py).
 Queue waits aren't included: they can't be predicted.
 """
 
@@ -26,16 +26,12 @@ SECONDS_PER_IMAGE = (0.000137, 0.002013)
 # Measured the same day on images of the ImageNet subset in dataset 57, which
 # are small; larger images load more slowly.
 LOADER_IMAGES_PER_SECOND = 1110.0
-# Training job 16 (Nov 2026) averaged 186 images/s over 18 epochs, reading
-# from the shared disk; the same architecture trains at 233 images/s with the
-# images on the node's own disk.
-SHARED_DISK = 186 / 233
 
 
 def images_per_second(flops: float) -> float:
     """Images trained per second, for an architecture of `flops` FLOPs per image."""
     a, b = SECONDS_PER_IMAGE
-    return min(1 / (a + b * flops / 1e9), LOADER_IMAGES_PER_SECOND) * SHARED_DISK
+    return min(1 / (a + b * flops / 1e9), LOADER_IMAGES_PER_SECOND)
 
 
 def hours(epochs: int, train_images: int, flops: float) -> float:

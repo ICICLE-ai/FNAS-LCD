@@ -14,10 +14,12 @@ accepts exactly the arguments FNAS-LCD sends and refuses anything else.
       With --resume_from, continue a training that Expanse's time limit
       stopped in the training job TRAINING_JOB, if the same Tapis user ran
       that job or is an admin: its checkpoints are copied into this job's
-      output folder, and the trainer resumes from them.
+      output folder, and the trainer resumes from them. The dataset is first
+      unpacked onto the node's own disk, which reads much faster than
+      Expanse's shared disk.
   upload
-      Unpack dataset.tar, which Tapis copied into the job's folder, into
-      dataset/ there, and record which Tapis user uploaded it.
+      Keep dataset.tar, which Tapis copied into the job's folder, for
+      training jobs to unpack, and record which Tapis user uploaded it.
   delete UPLOAD_JOB
       Delete the folder of the upload job UPLOAD_JOB, if the same Tapis user
       uploaded it or is one of the site's admins (web/config.py).
@@ -28,6 +30,8 @@ Folders inside the container, bound by the apps:
                (read-only for training jobs)
   /trainings   the folder holding every training job's folder
                (read-only, for training jobs only)
+  /scratch     the node's own disk (for training jobs only), where Expanse
+               names each job's folder in TMPDIR
 """
 
 from __future__ import annotations
@@ -38,6 +42,7 @@ import re
 import shutil
 import sys
 import tarfile
+import time
 from pathlib import Path
 
 # The site's settings, in the same image: its admins may use any upload.
@@ -113,6 +118,26 @@ def continue_from(job: str, me: str, out: Path) -> None:
     print(f"Continuing from job {job}: copied its {what}", flush=True)
 
 
+def unpack_dataset(upload: Path, node_disk: Path) -> Path:
+    """The folder to train on for the dataset in the upload job's folder
+    `upload`: its archive, unpacked onto this node's own disk. Uploads from
+    before the archive was kept were unpacked on the shared disk, and are
+    read there."""
+    archive = upload / ARCHIVE
+    if not archive.is_file():
+        return upload / "dataset"
+    target = node_disk / "dataset"
+    start = time.monotonic()
+    # The service sends a plain tar of an already-checked dataset. The "data"
+    # filter refuses anything that could land outside the target folder all
+    # the same: absolute paths, "..", links, device files.
+    with tarfile.open(archive, "r:") as tf:
+        tf.extractall(target, filter="data")
+    print(f"Unpacked {ARCHIVE} onto the node's own disk in "
+          f"{(time.monotonic() - start) / 60:.1f} min", flush=True)
+    return target
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:  # type: ignore[override]
         fail(f"{self.prog}: {message}")
@@ -165,9 +190,11 @@ def train(argv: list[str]) -> None:
     _refuse_repeats(argv)
     args = parser.parse_args(argv)
 
-    data_dir = DATASETS / args.dataset / "dataset"
-    if not (data_dir / "train").is_dir():
-        fail(f"no dataset with a train/ folder at {data_dir}")
+    # Expanse names this job's folder on the node's own disk in TMPDIR, and
+    # the training app binds that disk into the container.
+    node_disk = os.environ.get("TMPDIR", "")
+    if not node_disk or not os.path.isdir(node_disk):
+        fail("this node's own disk isn't reachable (TMPDIR)")
     me = job_owner()
     check_owner(DATASETS / args.dataset, me, "train with")
     out = WORKSPACE / "output"
@@ -175,6 +202,9 @@ def train(argv: list[str]) -> None:
     (WORKSPACE / TRAINED_BY_FILE).write_text(me + "\n")
     if args.resume_from:
         continue_from(args.resume_from, me, out)
+    data_dir = unpack_dataset(DATASETS / args.dataset, Path(node_disk))
+    if not (data_dir / "train").is_dir():
+        fail(f"no dataset with a train/ folder at {data_dir}")
 
     # The same training settings as the earlier training app on Pitzer
     # (fnas-lcd-train 0.1.3).
@@ -219,29 +249,18 @@ def upload(argv: list[str]) -> None:
         fail("upload takes no arguments")
     owner = job_owner()
     archive = WORKSPACE / ARCHIVE
-    target = WORKSPACE / "dataset"
     if not archive.is_file():
         fail(f"no {ARCHIVE} in the job's folder")
-    if target.exists():
-        fail(f"{target} already exists")
-
-    partial = WORKSPACE / "dataset.partial"
-    shutil.rmtree(partial, ignore_errors=True)
-    # The service sends a plain tar of an already-checked dataset. The "data"
-    # filter refuses anything that could land outside the target folder all
-    # the same: absolute paths, "..", links, device files.
+    # Kept as it is: each training job unpacks it onto its node's own disk
+    # (unpack_dataset). Counting its classes checks that it is a tar with a
+    # train/ folder.
     with tarfile.open(archive, "r:") as tf:
-        tf.extractall(partial, filter="data")
-    if not (partial / "train").is_dir():
+        classes = {parts[1] for parts in (Path(name).parts for name in tf.getnames())
+                   if len(parts) > 2 and parts[0] == "train"}
+    if not classes:
         fail("the archive has no train/ folder")
-    partial.rename(target)
     (WORKSPACE / OWNER_FILE).write_text(owner + "\n")
-    archive.unlink()
-
-    classes = sum(1 for d in (target / "train").iterdir() if d.is_dir())
-    files = sum(len(names) for _, _, names in os.walk(target))
-    print(f"Unpacked {files} files ({classes} classes in train/) into {target}, "
-          f"uploaded by {owner}", flush=True)
+    print(f"Kept {ARCHIVE} ({len(classes)} classes in train/), uploaded by {owner}", flush=True)
 
 
 def delete(argv: list[str]) -> None:
@@ -259,10 +278,6 @@ def delete(argv: list[str]) -> None:
 
 
 def main() -> None:
-    # Expanse points TMPDIR at the job's folder on the node's local disk,
-    # which doesn't exist inside the container; use the container's /tmp.
-    if not os.path.isdir(os.environ.get("TMPDIR", "/tmp")):
-        os.environ["TMPDIR"] = "/tmp"
     modes = {"train": train, "upload": upload, "delete": delete}
     if len(sys.argv) < 2 or sys.argv[1] not in modes:
         fail(f"the first argument must be one of: {', '.join(modes)}")

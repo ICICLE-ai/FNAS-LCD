@@ -454,7 +454,7 @@ def _fail_upload(ds_id: int, name: str, uploader: str, reason: str,
 # with the uploader's own Tapis login: it re-packs the validated folder into a
 # plain tar and runs the upload app. Tapis downloads the tar into that job's
 # folder from a temporary link to this service (upload_links), and the job
-# unpacks it there. Then the dataset is ready for training, and nothing of it
+# keeps it there. Then the dataset is ready for training, and nothing of it
 # is kept on this container's disk (which a pod restart wipes anyway).
 
 _INTERRUPTED = ("Copying to Expanse was interrupted by a service restart. "

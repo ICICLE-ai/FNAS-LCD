@@ -1,7 +1,7 @@
 {
   "id": "fnas-lcd-expanse-upload",
   "version": "0.1.0",
-  "description": "FNAS-LCD: copy an uploaded dataset onto SDSC Expanse (Tapis downloads the archive into the job's folder and the job unpacks it there), or delete one. Submitted by the FNAS-LCD service with each user's own login.",
+  "description": "FNAS-LCD: copy an uploaded dataset onto SDSC Expanse (Tapis downloads the archive into the job's folder, where the job keeps it), or delete one. Submitted by the FNAS-LCD service with each user's own login.",
   "runtime": "SINGULARITY",
   "runtimeOptions": [
     "SINGULARITY_RUN"
@@ -27,7 +27,7 @@
           "name": "mode",
           "arg": "upload",
           "inputMode": "REQUIRED",
-          "description": "src/training/expanse_job.py's mode: \"upload\" unpacks the archive input into dataset/ in the job's folder; \"delete <upload job id>\" deletes the folder of an upload made by the same Tapis user."
+          "description": "src/training/expanse_job.py's mode: \"upload\" keeps the archive input in the job's folder, for training jobs to unpack; \"delete <upload job id>\" deletes the folder of an upload made by the same Tapis user."
         }
       ],
       "containerArgs": [

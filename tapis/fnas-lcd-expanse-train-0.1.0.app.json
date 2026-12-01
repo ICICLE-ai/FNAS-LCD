@@ -53,13 +53,19 @@
           "name": "datasets",
           "arg": "--bind /expanse/lustre/scratch/harvest/temp_project/jobs/fnas-lcd/uploads:/datasets:ro",
           "inputMode": "FIXED",
-          "description": "Every uploaded dataset, read-only, as /datasets/<upload job id>/dataset."
+          "description": "Every uploaded dataset, read-only, as /datasets/<upload job id>."
         },
         {
           "name": "trainings",
           "arg": "--bind /expanse/lustre/scratch/harvest/temp_project/jobs/fnas-lcd/training:/trainings:ro",
           "inputMode": "FIXED",
           "description": "Every training job's folder, read-only, as /trainings/<training job id>, so a training stopped by Expanse's time limit can continue from its checkpoints in a new job."
+        },
+        {
+          "name": "node-disk",
+          "arg": "--bind /scratch",
+          "inputMode": "FIXED",
+          "description": "The node's own disk, where each job unpacks its dataset; Expanse names the job's folder there in TMPDIR."
         }
       ],
       "schedulerOptions": [
