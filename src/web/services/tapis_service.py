@@ -335,25 +335,36 @@ def cancel(token: str, uuid: str) -> None:
 TIME_LIMIT = "time limit"    # Slurm stopped it at its time limit
 NOT_STARTED = "not started"  # it never reached Slurm, e.g. Expanse refused it
 
+# The end of the line Slurm writes into a job's log when it stops the job at
+# its time limit, e.g. "slurmstepd: error: *** JOB 56253781 ON exp-4-57
+# CANCELLED AT 2026-12-06T05:00:02 DUE TO TIME LIMIT ***".
+_SLURM_TIME_LIMIT = b"DUE TO TIME LIMIT ***"
+
 
 def ending(uuid: str, username: str, stop: Optional[threading.Event] = None) -> Optional[str]:
     """How a job that ended without finishing ended, read with its owner's
     newest token: TIME_LIMIT if Slurm stopped it at its time limit, or
     NOT_STARTED if Tapis never got a Slurm job id for it, as when Expanse's
     scheduler refuses a job. None for any other ending, or if Tapis refuses
-    to say, or if `stop` is set first."""
+    to say, or if `stop` is set first.
+
+    Tapis marks a job that Slurm stopped at its time limit with the condition
+    SCHEDULER_TIMEOUT, but it can lose that mark when its own handling of the
+    job is interrupted after Slurm stopped it. Slurm's line in the job's log
+    (_SLURM_TIME_LIMIT) still says so then."""
     try:
         job = _until_answered(username, lambda token: _call("getJob", token, jobUuid=uuid),
                               f"say how job {uuid} ended", stop)
+        if job is None:
+            return None
+        if getattr(job, "condition", None) == "SCHEDULER_TIMEOUT":
+            return TIME_LIMIT
+        if not getattr(job, "remoteJobId", None):
+            return NOT_STARTED
+        log = read_output(uuid, username, LOG_FILE, stop)
     except Exception:  # noqa: BLE001
         return None
-    if job is None:
-        return None
-    if getattr(job, "condition", None) == "SCHEDULER_TIMEOUT":
-        return TIME_LIMIT
-    if not getattr(job, "remoteJobId", None):
-        return NOT_STARTED
-    return None
+    return TIME_LIMIT if log and _SLURM_TIME_LIMIT in log else None
 
 
 # Refusals in a row (e.g. the job doesn't exist) after which a job counts as lost.
