@@ -62,13 +62,15 @@ configured the database, object storage and Tapis settings on the pod. Its
 logs are visible in TapisUI.
 
 **Training** runs on SDSC Expanse (`expanse-tapis-static`), with each
-user's own ICICLE login, through the apps in `tapis/`. Every job runs as
-Expanse's shared `harvest` account and is charged to the `uot260`
-allocation, like other ICICLE services' jobs there. Uploaded datasets are
-copied there before they can be trained. Expanse ends a job after 800
-minutes, and a training that needs longer continues in a new job; it runs
-at most 10 of a user's jobs at a time per queue; SDSC deletes the datasets
-90 days after they're written. The site shows these limits.
+user's own ICICLE login, through the apps in `tapis/`. ICICLE gives access
+to `expanse-tapis-static` only to the accounts on its list; the site
+checks it before an upload or a search. Every job runs as Expanse's shared
+`harvest` account and is charged to the `uot260` allocation, like other
+ICICLE services' jobs there. Uploaded datasets are copied there before
+they can be trained. Expanse ends a job after 800 minutes, and a training
+that needs longer continues in a new job; it runs at most 10 of a user's
+jobs at a time per queue; SDSC deletes the datasets 90 days after they're
+written. The site shows these limits.
 
 Training used to run on OSC Pitzer under one shared account. The pod
 still has that setup's settings: this version ignores `TAPIS_REFRESH_TOKEN`

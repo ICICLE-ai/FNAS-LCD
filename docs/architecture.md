@@ -125,7 +125,7 @@ that a given id belongs to another user.
 ## What's deliberately not solved here
 
 - **Data on Expanse isn't private.** Every job runs as the same `harvest`
-  account, and `expanse-tapis-static` is public, so other ICICLE users can
+  account, so every ICICLE user with access to `expanse-tapis-static` can
   read the uploaded datasets and trained models there. The upload and
   search pages say so.
 - **Whether this needs to be a continuously-running service at all is an

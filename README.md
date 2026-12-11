@@ -10,7 +10,9 @@ Expanse's GPUs, and gives you the trained model.
 - **Output:** the trained model (a TorchScript file), its accuracy on your validation images,
   and its architecture.
 
-Use it at https://fnaslcd.pods.icicleai.tapis.io with your ICICLE account.
+Use it at https://fnaslcd.pods.icicleai.tapis.io with your ICICLE account. Your account
+needs access to SDSC Expanse, which ICICLE gives on request: ask Brijesh Brunda Yogananda
+(brundayogananda.1@osu.edu).
 
 **Tags:** AI4CI <!-- TODO -->
 

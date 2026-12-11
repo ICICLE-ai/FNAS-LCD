@@ -44,6 +44,11 @@ METRICS_FILE = "best_metrics.json"
 LOG_FILE = "tapisjob.out"
 EPOCHS_FILE = "train_metrics.csv"            # a line per epoch trained in that job
 
+# The Tapis system the apps run their jobs on (execSystemId in tapis/*.app.json).
+# ICICLE gives access to it only to the accounts on its list, on request.
+EXPANSE_SYSTEM = "expanse-tapis-static"
+EXPANSE_ACCESS_CONTACT = "Brijesh Brunda Yogananda (brundayogananda.1@osu.edu)"
+
 # Where the upload app keeps each upload: a folder per upload job, named after
 # the job, holding the dataset's archive (tapis/fnas-lcd-expanse-upload-*.json).
 # On expanse-tapis-static, Tapis paths start at harvest's scratch space.
@@ -85,6 +90,30 @@ def get_userinfo(access_token: str) -> str:
         raise RuntimeError(f"Tapis userinfo request failed "
                            f"({resp.status_code}): {resp.text[:300]}")
     return resp.json()["result"]["username"]
+
+
+def access_problem(username: Optional[str]) -> Optional[str]:
+    """Why `username` can't train on Expanse, if Tapis refuses their account
+    access to EXPANSE_SYSTEM, as it does to accounts not on ICICLE's list:
+    it then refuses the site their jobs' files too, so no training of theirs
+    can finish. None if Tapis lets them in, or if it doesn't say, e.g. in an
+    outage or with no login of theirs at hand, so that only a refusal stops
+    anyone."""
+    import requests
+
+    token = user_tokens.current(username) if settings.tapis_enabled else None
+    if not token:
+        return None
+    try:
+        resp = requests.get(f"{settings.tapis_base_url}/v3/systems/{EXPANSE_SYSTEM}",
+                            headers={"X-Tapis-Token": token}, timeout=30)
+    except requests.RequestException:
+        return None
+    if resp.status_code != 403:
+        return None
+    return (f"Your ICICLE account ({username}) doesn't have access to SDSC Expanse "
+            f"({EXPANSE_SYSTEM}), which FNAS-LCD needs to train your models. Ask "
+            f"{EXPANSE_ACCESS_CONTACT} to add your account, then try again.")
 
 
 # ── keeping a user's login (the service's OAuth client) ────────────────────

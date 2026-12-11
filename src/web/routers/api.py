@@ -23,7 +23,7 @@ from ..models import (
     SearchRequest,
     SearchResponse,
 )
-from ..services import dataset_service, resumable_uploads, user_tokens
+from ..services import dataset_service, resumable_uploads, tapis_service, user_tokens
 
 router = APIRouter(prefix="/api")
 
@@ -150,6 +150,9 @@ def upload_dataset(
         raise HTTPException(
             403, "Log in through the ICICLE portal before uploading a dataset."
         )
+    problem = tapis_service.access_problem(uploaded_by)
+    if problem:
+        raise HTTPException(403, problem)
 
     if not file.filename:
         raise HTTPException(400, "Filename is required")
@@ -291,6 +294,9 @@ def create_job(req: JobCreateRequest, session: dict = Depends(get_session)):
         raise HTTPException(
             403, "Log in through the ICICLE portal before submitting a job."
         )
+    problem = tapis_service.access_problem(submitted_by)
+    if problem:
+        raise HTTPException(403, problem)
 
     with get_db() as conn:
         _dataset_for_jobs(conn, req.dataset_id, submitted_by)
