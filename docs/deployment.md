@@ -21,9 +21,6 @@ Pushing to `main` triggers `.github/workflows/deploy.yaml`
 
 `component-info.yaml` is separate — ICICLE catalog metadata (owner,
 classification, license, etc.), not part of the build or deploy mechanics.
-It still has several unresolved `CONFIRM`/`TODO` fields (license,
-`publicAccess`, `codeReviewConducted`) that were deliberately left for the
-maintainer/team to confirm rather than guessed.
 
 ## Required configuration
 

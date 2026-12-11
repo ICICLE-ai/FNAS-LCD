@@ -16,7 +16,7 @@ Use it at https://fnaslcd.pods.icicleai.tapis.io with your ICICLE account.
 
 ### License
 
-<!-- TODO: license not yet chosen. Badge/link to be filled in once decided. --> 
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 
 ## References
 - [Diátaxis](https://diataxis.fr/) — the documentation framework this README follows
