@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from ..config import settings
 from ..database import get_db
-from ..deps import apply_session_cookie, get_session
-from .api import _row_to_dataset, _row_to_job
+from ..deps import get_session
+from .api import _dataset_for_jobs, _row_to_dataset, _row_to_job
 from ..services import dataset_service
 
 router = APIRouter()
@@ -20,22 +20,24 @@ _TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
 templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
 templates.env.globals["max_upload_bytes"] = settings.max_upload_bytes
 templates.env.globals["max_upload_label"] = dataset_service.format_size(settings.max_upload_bytes)
+templates.env.globals["upload_resume_days"] = settings.upload_resume_days
+templates.env.globals["failed_upload_days"] = settings.failed_upload_days
+# For the notices about training on Expanse (search, upload and job pages).
+templates.env.globals["tapis_enabled"] = settings.tapis_enabled
+templates.env.globals["max_job_minutes"] = settings.tapis_max_minutes
+templates.env.globals["max_epochs"] = settings.max_epochs
+templates.env.globals["jobs_per_user"] = settings.expanse_jobs_per_user
+templates.env.globals["dataset_lifetime_days"] = settings.dataset_lifetime_days
 
 
 # ── helpers ────────────────────────────────────────────────────────────────
-
-def _get_datasets(conn) -> list:
-    return conn.execute(
-        "SELECT * FROM datasets WHERE is_ready=1 ORDER BY id"
-    ).fetchall()
-
 
 def _get_device_configs(conn) -> list:
     return conn.execute("SELECT * FROM device_configs ORDER BY id").fetchall()
 
 
 def _get_jobs(conn, tapis_username, status=None, limit=50):
-    # tapis_username=None (no connected account) matches nothing -- SQL's
+    # tapis_username=None (not logged in) matches nothing -- SQL's
     # `= NULL` is never true, so this naturally returns zero rows rather
     # than needing a special case.
     if status:
@@ -73,11 +75,11 @@ def _job_stats(conn, tapis_username) -> dict:
 # ── pages ──────────────────────────────────────────────────────────────────
 
 @router.get("/", response_class=HTMLResponse)
-def index(request: Request, response: Response, submitted: int | None = Query(None),
+def index(request: Request, submitted: int | None = Query(None),
           session: dict = Depends(get_session)):
     tapis_username = session.get("tapis_username")
     with get_db() as conn:
-        ds_count = conn.execute("SELECT COUNT(*) AS count FROM datasets WHERE is_ready=1").fetchone()["count"]
+        ds_count = len(dataset_service.usable_datasets(conn, tapis_username))
         stats = _job_stats(conn, tapis_username)
         recent = conn.execute(
             "SELECT jobs.*, datasets.name AS dataset_name FROM jobs "
@@ -87,28 +89,28 @@ def index(request: Request, response: Response, submitted: int | None = Query(No
         ).fetchall()
     recent_jobs = [_row_to_job(r) for r in recent]
     active = {"pending", "searching", "training", "exporting"}
-    page = templates.TemplateResponse(request, "index.html", {
+    return templates.TemplateResponse(request, "index.html", {
         "dataset_count": ds_count,
         "stats": stats,
         "recent_jobs": recent_jobs,
         "has_active": any(j.status in active for j in recent_jobs),
         "submitted": submitted,
     })
-    return apply_session_cookie(response, page)
 
 
 # ── datasets ───────────────────────────────────────────────────────────────
 
 @router.get("/datasets", response_class=HTMLResponse)
-def datasets_page(request: Request):
+def datasets_page(request: Request, session: dict = Depends(get_session)):
     # Unlike the search form, list uploads that aren't ready (yet), with
     # their status, so uploaders can follow them and see failures.
     with get_db() as conn:
         datasets = conn.execute(
             "SELECT * FROM datasets WHERE is_ready=1 OR is_upload=1 ORDER BY id"
         ).fetchall()
+    user = session.get("tapis_username")
     return templates.TemplateResponse(request, "datasets.html", {
-        "datasets": [_row_to_dataset(r) for r in datasets],
+        "datasets": [_row_to_dataset(r) for r in datasets if dataset_service.can_use(r, user)],
     })
 
 
@@ -117,50 +119,12 @@ def dataset_upload_form(request: Request):
     return templates.TemplateResponse(request, "dataset_upload.html")
 
 
-# A plain `def` (not async) so FastAPI runs it in a worker thread: extracting
-# a multi-GB archive would otherwise block every other request meanwhile.
-@router.post("/datasets/upload", response_class=HTMLResponse)
-def dataset_upload_handler(
-    request: Request,
-    response: Response,
-    name: str = Form(...),
-    file: UploadFile = File(...),
-    session: dict = Depends(get_session),
-):
-    def form_error(message: str):
-        page = templates.TemplateResponse(request, "dataset_upload.html", {"error": message})
-        return apply_session_cookie(response, page)
-
-    # Uploads are attributed, like jobs: only the uploader may delete one.
-    if not session.get("tapis_username"):
-        return form_error("Connect your Tapis account before uploading a dataset.")
-
-    if not file.filename:
-        return form_error("Filename is required")
-
-    allowed = (".zip", ".tar", ".tar.gz", ".tgz")
-    if not any(file.filename.endswith(ext) for ext in allowed):
-        return form_error(f"Unsupported format. Allowed: {', '.join(allowed)}")
-
-    if file.size is not None and file.size > settings.max_upload_bytes:
-        return form_error(f"File too large: the maximum upload size is "
-                          f"{dataset_service.format_size(settings.max_upload_bytes)}.")
-
-    try:
-        info = dataset_service.add_uploaded_dataset(
-            name, file.file, file.filename, uploaded_by=session["tapis_username"])
-    except Exception as e:
-        return form_error(str(e))
-
-    redirect = RedirectResponse(f"/datasets/{info['id']}", status_code=303)
-    return apply_session_cookie(response, redirect)
-
-
 @router.get("/datasets/{dataset_id}", response_class=HTMLResponse)
-def dataset_detail(request: Request, dataset_id: int):
+def dataset_detail(request: Request, dataset_id: int, session: dict = Depends(get_session)):
+    user = session.get("tapis_username")
     with get_db() as conn:
         row = conn.execute("SELECT * FROM datasets WHERE id=%s", (dataset_id,)).fetchone()
-        if row is None:
+        if row is None or not dataset_service.can_use(row, user):
             raise HTTPException(404, "Dataset not found")
         jobs = conn.execute(
             "SELECT * FROM jobs WHERE dataset_id=%s ORDER BY id DESC LIMIT 20",
@@ -175,9 +139,9 @@ def dataset_detail(request: Request, dataset_id: int):
 # ── search ─────────────────────────────────────────────────────────────────
 
 @router.get("/search", response_class=HTMLResponse)
-def search_form(request: Request):
+def search_form(request: Request, session: dict = Depends(get_session)):
     with get_db() as conn:
-        datasets = _get_datasets(conn)
+        datasets = dataset_service.usable_datasets(conn, session.get("tapis_username"))
         devices = _get_device_configs(conn)
     return templates.TemplateResponse(request, "search.html", {
         "datasets": [_row_to_dataset(r) for r in datasets],
@@ -188,59 +152,62 @@ def search_form(request: Request):
 @router.post("/search", response_class=HTMLResponse)
 def search_run(
     request: Request,
-    response: Response,
     dataset_id: int = Form(...),
     device_type: str = Form(...),
     budget: float = Form(...),
+    epochs: int = Form(100),
     session: dict = Depends(get_session),
 ):
-    """Submit a job: search + export run in the background (demo: training
-    is skipped). Redirects home with a 'submitted' flash; track progress
-    and download from the job's page."""
+    """Submit a job: search, training (when remote training is enabled)
+    and export run in the background. Redirects home with a 'submitted'
+    flash; track progress and download from the job's page. With remote
+    training, a user whose login the site isn't keeping is first sent to
+    allow that (routers/auth.py), then to their jobs."""
+    from ..services import user_tokens
     from ..services.job_manager import job_manager
 
     with get_db() as conn:
-        datasets = _get_datasets(conn)
+        datasets = dataset_service.usable_datasets(conn, session.get("tapis_username"))
         devices = _get_device_configs(conn)
-        ds = conn.execute("SELECT * FROM datasets WHERE id=%s", (dataset_id,)).fetchone()
+        _dataset_for_jobs(conn, dataset_id, session.get("tapis_username"))
         dev = conn.execute("SELECT * FROM device_configs WHERE name=%s", (device_type,)).fetchone()
 
-    if ds is None:
-        raise HTTPException(404, "Dataset not found")
     if dev is None:
         raise HTTPException(400, f"Unknown device: {device_type}")
 
-    if not session.get("tapis_username"):
-        page = templates.TemplateResponse(request, "search.html", {
+    def form_error(message: str):
+        return templates.TemplateResponse(request, "search.html", {
             "datasets": [_row_to_dataset(r) for r in datasets],
             "devices": [dict(r) for r in devices],
-            "error": "Connect your Tapis account before submitting a job.",
+            "error": message,
         })
-        return apply_session_cookie(response, page)
+
+    user = session.get("tapis_username")
+    if not user:
+        return form_error("Log in through the ICICLE portal before submitting a job.")
+    if not 1 <= epochs <= settings.max_epochs:
+        return form_error(f"Epochs must be between 1 and {settings.max_epochs:,}.")
 
     try:
         job = job_manager.create_and_start(
             dataset_id=dataset_id,
             device_type=device_type,
             budget=budget,
-            submitted_by=session["tapis_username"],
+            epochs=epochs,
+            submitted_by=user,
         )
     except ValueError as e:
-        page = templates.TemplateResponse(request, "search.html", {
-            "datasets": [_row_to_dataset(r) for r in datasets],
-            "devices": [dict(r) for r in devices],
-            "error": str(e),
-        })
-        return apply_session_cookie(response, page)
+        return form_error(str(e))
 
-    redirect = RedirectResponse(f"/?submitted={job.id}", status_code=303)
-    return apply_session_cookie(response, redirect)
+    if settings.tapis_enabled and not user_tokens.is_kept(user):
+        return RedirectResponse("/auth/tapis/login", status_code=303)
+    return RedirectResponse(f"/?submitted={job.id}", status_code=303)
 
 
 # ── jobs ───────────────────────────────────────────────────────────────────
 
 @router.get("/jobs", response_class=HTMLResponse)
-def jobs_page(request: Request, response: Response, status: str | None = Query(None),
+def jobs_page(request: Request, status: str | None = Query(None),
               session: dict = Depends(get_session)):
     tapis_username = session.get("tapis_username")
     with get_db() as conn:
@@ -248,26 +215,23 @@ def jobs_page(request: Request, response: Response, status: str | None = Query(N
         stats = _job_stats(conn, tapis_username)
     job_list = [_row_to_job(j) for j in jobs]
     active = {"pending", "searching", "training", "exporting"}
-    page = templates.TemplateResponse(request, "jobs.html", {
+    return templates.TemplateResponse(request, "jobs.html", {
         "jobs": job_list,
         "has_active": any(j.status in active for j in job_list),
         "stats": stats,
         "filter_status": status or "",
     })
-    return apply_session_cookie(response, page)
 
 
 @router.get("/account", response_class=HTMLResponse)
-def account_page(request: Request, response: Response, session: dict = Depends(get_session)):
-    page = templates.TemplateResponse(request, "account.html", {
+def account_page(request: Request, session: dict = Depends(get_session)):
+    return templates.TemplateResponse(request, "account.html", {
         "tapis_username": session.get("tapis_username"),
     })
-    return apply_session_cookie(response, page)
 
 
 @router.get("/jobs/{job_id}", response_class=HTMLResponse)
-def job_detail(request: Request, job_id: int, response: Response,
-               session: dict = Depends(get_session)):
+def job_detail(request: Request, job_id: int, session: dict = Depends(get_session)):
     with get_db() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE id=%s", (job_id,)).fetchone()
         # 404, not 403, for someone else's job -- don't reveal that a given
@@ -276,8 +240,9 @@ def job_detail(request: Request, job_id: int, response: Response,
                 or row["submitted_by"] != session["tapis_username"]:
             raise HTTPException(404, "Job not found")
         ds = conn.execute("SELECT * FROM datasets WHERE id=%s", (row["dataset_id"],)).fetchone()
-    page = templates.TemplateResponse(request, "job_detail.html", {
+    from ..services import user_tokens
+    return templates.TemplateResponse(request, "job_detail.html", {
         "job": _row_to_job(row),
         "dataset": _row_to_dataset(ds) if ds else None,
+        "login_kept": user_tokens.is_kept(session["tapis_username"]),
     })
-    return apply_session_cookie(response, page)

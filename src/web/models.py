@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 from pydantic import BaseModel, Field
+
+from .config import MAX_EPOCHS
 
 
 # ── dataset schemas ────────────────────────────────────────────────────────
@@ -20,10 +22,14 @@ class DatasetResponse(BaseModel):
     description: str = ""
     created_at: str = ""
     uploaded_by: Optional[str] = None
-    # "ready", or for an upload still in progress "uploading" / "copying"
-    # (to the training system), or "failed" with the reason in status_detail.
+    # "ready", or for an upload still in progress "uploading", "checking" (its
+    # archive) or "copying" (to Expanse); "deleting" while its copy there is
+    # being deleted, "expired" once SDSC has deleted that copy (see
+    # expires_on), or "failed" with the reason in status_detail.
     status: str = "ready"
     status_detail: Optional[str] = None
+    # The day SDSC deletes the upload's copy on Expanse.
+    expires_on: Optional[date] = None
 
     class Config:
         from_attributes = True
@@ -75,7 +81,7 @@ class JobCreateRequest(BaseModel):
     dataset_id: int
     device_type: str = "jetson_gpu"
     budget: float
-    epochs: int = 100
+    epochs: int = Field(100, ge=1, le=MAX_EPOCHS)
     warmup: int = 5
     batch_size: int = 64
     workers: int = 4
@@ -114,6 +120,12 @@ class JobResponse(BaseModel):
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
     submitted_by: Optional[str] = None
+    # A training longer than one Expanse job continues in new ones (nas_runner).
+    train_part: Optional[int] = None
+    epochs_done: Optional[int] = None
+    estimated_hours: Optional[float] = None
+    # The Tapis state of the training's current Expanse job, as last seen.
+    remote_state: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -128,6 +140,9 @@ class JobStatusResponse(BaseModel):
     status: str
     best_val_acc: Optional[float] = None
     error_message: Optional[str] = None
+    # A training's progress (see JobResponse), for the job page to show.
+    epochs_done: Optional[int] = None
+    remote_state: Optional[str] = None
 
 
 # ── generic ────────────────────────────────────────────────────────────────

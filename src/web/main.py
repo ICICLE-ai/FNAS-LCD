@@ -29,16 +29,25 @@ async def lifespan(app: FastAPI):
     from web.config import settings, ensure_storage_dirs
     from web.database import init_db
     from web.services.storage_service import ensure_bucket
+    from web.services import dataset_service, resumable_uploads
 
+    if settings.tapis_enabled and not (settings.tapis_client_id and settings.tapis_client_key):
+        # Without its OAuth client the site can't keep users' logins, and a
+        # training longer than one Expanse job would stall between jobs.
+        raise RuntimeError("TAPIS_CLIENT_ID and TAPIS_CLIENT_KEY must be set "
+                           "(see tapis/register_client.py)")
     ensure_storage_dirs()
     init_db()
     ensure_bucket()
+    # Unfinished uploads didn't survive the restart (see resumable_uploads).
+    dataset_service.forget_interrupted_uploads()
+    resumable_uploads.keep_clean()
     print(f"  Database: {settings.postgres_host}:{settings.postgres_port}/{settings.postgres_db}")
     print(f"  Storage:  {settings.storage_dir} (local) + {settings.s3_endpoint_url}/{settings.s3_bucket} (models)")
     if settings.tapis_enabled:
         print(f"  Training: {settings.tapis_base_url} "
               f"app={settings.tapis_app_id}:{settings.tapis_app_version} "
-              f"system={settings.tapis_system} queue={settings.tapis_queue}")
+              f"upload app={settings.tapis_upload_app_id}:{settings.tapis_upload_app_version}")
         # Remote jobs outlive this process. Re-attach to any that were still
         # running when we last stopped, otherwise they finish unobserved and
         # their models are never collected.
@@ -46,13 +55,12 @@ async def lifespan(app: FastAPI):
         resumed = job_manager.resume_interrupted()
         if resumed:
             print(f"  Resumed:  {resumed} in-flight training job(s)")
-        # Copies of uploads to the execution system aren't resumed: their
-        # files were on this container's disk. Their uploaders are told to
-        # upload again.
-        from web.services.dataset_service import fail_interrupted_copies
-        interrupted = fail_interrupted_copies()
+        # Uploads being copied to Expanse or deleted from it: their jobs
+        # outlive this process too.
+        from web.services.dataset_service import resume_interrupted_copies
+        interrupted = resume_interrupted_copies()
         if interrupted:
-            print(f"  Failed:   {interrupted} dataset copy(ies) interrupted by the restart")
+            print(f"  Resumed:  {interrupted} dataset copy/delete(s) interrupted by the restart")
     else:
         print("  Training: local (TAPIS_ENABLED=0 — models are not trained)")
     print(f"  Server:   http://{settings.host}:{settings.port}")
@@ -84,7 +92,8 @@ def health():
 # Starlette writes an uploaded file to a temporary file in full before any
 # route code runs, so a route can only check the size after the disk space is
 # already used. The limit is therefore enforced here, while the body arrives.
-_UPLOAD_PATHS = {"/datasets/upload", "/api/datasets/upload"}
+# (The upload page's resumable uploads are limited in routers/uploads.py.)
+_UPLOAD_PATHS = {"/api/datasets/upload"}
 # Allowance for the multipart framing and the form's other fields.
 _UPLOAD_OVERHEAD_BYTES = 1024 * 1024
 
@@ -138,12 +147,30 @@ app.add_middleware(_UploadSizeLimit)
 _STATIC = Path(__file__).resolve().parent / "static"
 app.mount("/static", StaticFiles(directory=str(_STATIC)), name="static")
 
+# ── upload links ───────────────────────────────────────────────────────────
+# Outside the login gate: Tapis downloads uploads from here without a login
+# (see services/upload_links.py).
+from fastapi import HTTPException
+from fastapi.responses import FileResponse
+
+from web.services import upload_links
+
+
+@app.api_route(upload_links.PATH_PREFIX + "{secret}", methods=["GET", "HEAD"],
+               include_in_schema=False)
+def upload_link(secret: str):
+    path = upload_links.lookup(secret)
+    if path is None or not path.is_file():
+        raise HTTPException(404, "Not found")
+    return FileResponse(path, media_type="application/x-tar", filename="dataset.tar")
+
+
 # ── routers ────────────────────────────────────────────────────────────────
 from fastapi import Depends, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from web.deps import AuthRequired, require_login
-from web.routers import api, auth, ui
+from web.routers import api, auth, ui, uploads
 
 
 @app.exception_handler(AuthRequired)
@@ -159,12 +186,13 @@ async def _auth_required(request: Request, exc: AuthRequired):
     )
 
 
-# /health and /static are registered on `app` directly, above, so they stay
-# open. The OAuth routes are the non-token way in and are left ungated.
+# /health, /static and the upload links are registered on `app` directly,
+# above, so they stay open.
 _gate = [Depends(require_login)]
 app.include_router(ui.router, dependencies=_gate)    # HTML pages (no prefix)
 app.include_router(api.router, dependencies=_gate)   # JSON API (/api prefix)
-app.include_router(auth.router)  # Tapis OAuth account-connection routes
+app.include_router(uploads.router, dependencies=_gate)  # the upload page's resumable uploads
+app.include_router(auth.router, dependencies=_gate)  # keeping a user's login (/auth/tapis)
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────

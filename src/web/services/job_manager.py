@@ -11,6 +11,10 @@ from typing import Optional
 from ..config import settings
 from ..database import get_db
 from ..models import JobResponse
+from . import user_tokens
+
+# A job's statuses until it has ended.
+IN_PROGRESS = ("pending", "searching", "training", "exporting")
 
 
 class JobManager:
@@ -42,11 +46,9 @@ class JobManager:
     ) -> JobResponse:
         """Create a job row and launch it in a background thread.
 
-        `submitted_by` is the Tapis username of the connected user, when the
-        caller has one (see `deps.get_session`) — persisted on the row and
-        used for attribution (job name, Tapis description) so responsibility
-        for the job is known. The job itself still runs under the shared
-        service account on Pitzer, under its own work directory -- see
+        `submitted_by` is the Tapis username of the logged-in user (see
+        `deps.get_session`), persisted on the row. The training job runs on
+        Expanse with that user's own login -- see
         `nas_runner._run_remote_training`.
         """
         import datetime as dt
@@ -106,7 +108,7 @@ class JobManager:
         # Check current status
         with get_db() as conn:
             row = conn.execute(
-                "SELECT status, tapis_job_uuid FROM jobs WHERE id=%s",
+                "SELECT status FROM jobs WHERE id=%s",
                 (job_id,),
             ).fetchone()
         if row is None:
@@ -119,26 +121,24 @@ class JobManager:
         if row["status"] not in cancellable:
             return False
 
+        # The job's thread notices at once and stops its job on Expanse too
+        # (nas_runner._run_remote_training).
         evt.set()
-
-        # Stop the remote job as well. The polling loop also cancels when it
-        # notices the event, but doing it here means the allocation is released
-        # immediately rather than up to one poll interval later.
-        if row["tapis_job_uuid"]:
-            try:
-                from .tapis_service import cancel as tapis_cancel
-                tapis_cancel(row["tapis_job_uuid"])
-            except Exception as e:  # noqa: BLE001
-                # The local job is still cancelled; surface the remote failure
-                # rather than pretending everything stopped cleanly.
-                print(f"WARNING: could not cancel remote job "
-                      f"{row['tapis_job_uuid']}: {e}")
         with get_db() as conn:
             conn.execute(
                 "UPDATE jobs SET status='cancelled', finished_at=%s WHERE id=%s",
                 (datetime.datetime.now().isoformat(), job_id),
             )
         return True
+
+    @staticmethod
+    def has_jobs_in_progress(username: str, besides: Optional[int] = None) -> bool:
+        """Whether any job of the user's, other than `besides`, hasn't ended."""
+        with get_db() as conn:
+            return conn.execute(
+                "SELECT 1 FROM jobs WHERE submitted_by=%s AND status = ANY(%s) AND id <> %s LIMIT 1",
+                (username, list(IN_PROGRESS), besides or 0),
+            ).fetchone() is not None
 
     # ── internal job runner ────────────────────────────────────────────
 
@@ -147,8 +147,9 @@ class JobManager:
 
         A restart kills the polling threads but not the remote training jobs
         they were watching. Their UUIDs are in Postgres, so pick them back up
-        rather than leaving them to run to completion unobserved. Returns the
-        number of jobs resumed.
+        rather than leaving them to run to completion unobserved. A restart
+        also forgets every user's token, so each waits for its owner's next
+        visit (see user_tokens). Returns the number of jobs resumed.
         """
         with get_db() as conn:
             rows = conn.execute(
@@ -190,6 +191,13 @@ class JobManager:
             with self._lock:
                 self._cancel_events.pop(job_id, None)
                 self._threads.pop(job_id, None)
+            # A user's login is kept only while a job of theirs is in progress.
+            # This one has ended, even if a cancel hasn't recorded that yet.
+            with get_db() as conn:
+                row = conn.execute("SELECT submitted_by FROM jobs WHERE id=%s", (job_id,)).fetchone()
+            user = row and row["submitted_by"]
+            if user and not self.has_jobs_in_progress(user, besides=job_id):
+                user_tokens.forget(user)
 
 
 # Singleton

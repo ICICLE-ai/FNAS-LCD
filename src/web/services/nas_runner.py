@@ -126,18 +126,16 @@ def _load_job(job_id: int) -> dict | None:
         conn.close()
 
 
-def _fetch_trained_model(uuid: str, structure_str: str, num_classes: int,
+def _fetch_trained_model(username: str, uuid: str, structure_str: str, num_classes: int,
                          save_dir: Path, output_path: Path) -> float | None:
-    """Retrieve the trained model from a finished Tapis job.
+    """Retrieve the trained model from a finished Tapis job, with the newest
+    token of the user who submitted it, waiting out Tapis outages
+    (tapis_service.read_output).
 
     Prefers a TorchScript model exported by the training job itself, which
     needs nothing from us. Container builds without that support return only a
     checkpoint, so fall back to rebuilding the architecture and loading the
     weights here.
-
-    Always downloads as the shared service account -- every job is submitted
-    under it too (see `_run_remote_training`), so it's also the only
-    identity that can see the job's outputs.
 
     Returns the best validation accuracy if the job reported it.
     """
@@ -145,19 +143,14 @@ def _fetch_trained_model(uuid: str, structure_str: str, num_classes: int,
 
     from . import tapis_service
 
-    available = tapis_service.list_outputs(uuid)
-
     # Preferred: the job exported a ready-to-serve model.
-    if tapis_service.MODEL_FILE in available:
-        data = tapis_service.download_output(uuid, tapis_service.MODEL_FILE)
-        if data:
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_bytes(data)
-        else:
-            raise RuntimeError(f"could not download {tapis_service.MODEL_FILE}")
+    data = tapis_service.read_output(uuid, username, tapis_service.MODEL_FILE)
+    if data:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(data)
     else:
         # Fallback: raw checkpoint -> rebuild + trace locally.
-        data = tapis_service.download_output(uuid, tapis_service.CHECKPOINT_FILE)
+        data = tapis_service.read_output(uuid, username, tapis_service.CHECKPOINT_FILE)
         if not data:
             raise RuntimeError(
                 f"training job {uuid} produced neither {tapis_service.MODEL_FILE} "
@@ -173,7 +166,7 @@ def _fetch_trained_model(uuid: str, structure_str: str, num_classes: int,
         )
 
     # Metrics are optional: older training containers do not emit them.
-    metrics = tapis_service.download_output(uuid, tapis_service.METRICS_FILE)
+    metrics = tapis_service.read_output(uuid, username, tapis_service.METRICS_FILE)
     if not metrics:
         return None
     try:
@@ -194,20 +187,93 @@ def _fail(job_id: int, message: str) -> None:
     )
 
 
-def _run_remote_training(job_id: int, job: dict, cancel_event: threading.Event) -> str | None:
-    """Submit a Tapis training job and wait for it. Returns the job UUID, or
-    None if it failed (in which case the job row is already marked failed).
+def _flops(job: dict, num_classes: int) -> float:
+    """The architecture's FLOPs per image: the search's count or, for an
+    architecture given with the job, the model's own (within 0.5% of it)."""
+    if job.get("search_flops"):
+        return job["search_flops"]
+    from Masternet import MasterNet  # noqa: E402
 
-    Every job runs under the shared service account on Pitzer, under the
-    service's own work directory (`settings.tapis_work_base`) -- regardless
-    of who submitted it through the UI. `submitted_by` is still recorded in
-    the job's name and Tapis-side description for attribution; it just no
-    longer selects which Tapis credential executes the job. (Previously a
-    connected user's own credential was used instead; that required each
-    user to have their own Pitzer account and writable work directory,
-    which isn't set up yet for anyone but the service account.)
+    model = MasterNet(plainnet_struct=job["structure_str"], num_classes=num_classes, no_create=True)
+    return model.get_FLOPs(224)
+
+
+def _too_long(job_id: int, job: dict, ds_row) -> str | None:
+    """Estimate the training's time on Expanse and record it. Returns why
+    it's refused if that's longer than settings.max_training_days. Datasets
+    uploaded before their images were counted aren't estimated, nor are demo
+    runs (max_iters), which train only a few steps."""
+    from . import training_time
+
+    if not ds_row["train_images"] or job.get("max_iters"):
+        return None
+    try:
+        flops = _flops(job, ds_row["num_classes"])
+    except Exception as e:  # noqa: BLE001
+        return f"Couldn't read the architecture: {e}"
+    hours = training_time.hours(job["epochs"], ds_row["train_images"], flops)
+    _update_status(job_id, estimated_hours=hours)
+    limit = settings.max_training_days * 24
+    if hours <= limit:
+        return None
+    most = training_time.max_epochs(ds_row["train_images"], flops, limit)
+    return (f"Training {job['epochs']:,} epochs would take about {hours / 24:.1f} days on Expanse "
+            f"(a rough estimate), more than the {settings.max_training_days}-day limit for the "
+            f"shared allocation. Choose at most {most:,} epochs.")
+
+
+# How often to read how many epochs a running training job has done, for the
+# progress bar on the job page.
+_PROGRESS_SECONDS = 300
+# When an Expanse job of a training never started (e.g. Expanse's scheduler
+# refused it), the minutes to wait before each new try, as for renewing a kept
+# login (user_tokens). If the last try doesn't start either, the training fails.
+_START_RETRY_MINUTES = (5, 5, 5, 60, 60)
+
+
+def _progress_recorder(job_id: int, uuid: str, username: str, epochs_done: int | None):
+    """For the progress bar on the job page: a callback for
+    tapis_service.watch (on_state) that records the state of the training's
+    Expanse job `uuid` when it changes and, while the job runs, how many
+    epochs the training has done, read every _PROGRESS_SECONDS. Best effort:
+    what fails is tried again later, and never stops the training."""
+    from . import tapis_service, user_tokens
+
+    last_state, next_read = None, 0.0
+
+    def record(state: str) -> None:
+        nonlocal last_state, next_read, epochs_done
+        try:
+            if state != last_state:
+                _update_status(job_id, remote_state=state)
+                last_state = state
+            if state == "RUNNING" and time.time() >= next_read:
+                next_read = time.time() + _PROGRESS_SECONDS
+                token = user_tokens.current(username)
+                done = tapis_service.epochs_so_far(token, uuid) if token else None
+                if done is not None and done > (epochs_done or 0):
+                    _update_status(job_id, epochs_done=done)
+                    epochs_done = done
+        except Exception:  # noqa: BLE001 - progress only
+            pass
+
+    return record
+
+
+def _run_remote_training(job_id: int, job: dict, cancel_event: threading.Event) -> str | None:
+    """Train on SDSC Expanse and wait for it. A training that Expanse's time
+    limit stops (settings.tapis_max_minutes per job) continues in a new job,
+    from the checkpoint of its last epoch, until it finishes. An Expanse job
+    that never starts, as when Expanse's scheduler refuses it, is sent again
+    a few times (_START_RETRY_MINUTES). Returns the UUID of the job that
+    finished it, or None if it failed (in which case the job row is already
+    marked failed) or was cancelled.
+
+    Runs with the submitter's own Tapis login (see user_tokens). If their
+    token expires, no login of theirs is kept, and they haven't opened
+    FNAS-LCD since, this waits for their next visit to go on.
     """
-    from . import tapis_service
+    from . import dataset_service, tapis_service, user_tokens
 
     conn = get_connection()
     try:
@@ -221,70 +287,109 @@ def _run_remote_training(job_id: int, job: dict, cancel_event: threading.Event) 
         _fail(job_id, f"Dataset not found: {job['dataset_id']}")
         return None
 
-    remote_path = ds_row["remote_path"]
-    if not remote_path:
-        # An upload gets a remote_path only once it has been copied to the
-        # training system (dataset_service.stage_upload). Submitting anyway
-        # would fail later during input staging with a far less obvious error.
-        _fail(job_id,
-              f"Dataset '{ds_row['name']}' is not ready for training: it hasn't "
-              f"been copied to the training system. An uploaded dataset can be "
-              f"trained once its status is Ready.")
-        return None
-
     submitted_by = job.get("submitted_by")
+    if not submitted_by:
+        _fail(job_id, "This job has no Tapis login to run with.")
+        return None
 
     uuid = job.get("tapis_job_uuid")
     if not uuid:
-        try:
-            uuid = tapis_service.submit_training(
-                submitted_by=submitted_by,
-                name=f"fnas-lcd-{_safe_filename_part(submitted_by)}-job-{job_id}",
-                structure_str=job["structure_str"],
-                num_classes=ds_row["num_classes"],
-                remote_dataset_path=remote_path,
-                epochs=job["epochs"],
-                max_iters=job["max_iters"],
-                batch_size=job["batch_size"],
-                workers=job["workers"],
-                lr=job["lr"],
-                warmup=job["warmup"],
-            )
-        except Exception as e:  # noqa: BLE001
-            _fail(job_id, f"Training submission failed: {e}")
+        problem = (dataset_service.training_problem(ds_row, submitted_by)
+                   or _too_long(job_id, job, ds_row))
+        if problem:
+            _fail(job_id, problem)
             return None
-        _update_status(job_id, tapis_job_uuid=uuid)
 
-    # Poll until the remote job stops progressing. Queue waits can be long, so
-    # this deliberately has no timeout of its own -- the job's own walltime
-    # bounds it.
+    part = job.get("train_part") or 1  # which Expanse job of the training
+    done = job.get("epochs_done")      # how many epochs it has done, as last read
+    resume_from = None
+    tries = 0                          # new tries of this Expanse job that never started
     while True:
-        if cancel_event.is_set():
+        if not uuid:
+            token = user_tokens.wait_for(submitted_by, cancel_event)
+            if token is None:
+                return None  # cancelled meanwhile
             try:
-                tapis_service.cancel(uuid)
-            except Exception:  # noqa: BLE001
-                pass
-            return None
+                uuid = tapis_service.submit_training(
+                    token,
+                    submitted_by=submitted_by,
+                    name=f"fnas-lcd-{_safe_filename_part(submitted_by)}-job-{job_id}",
+                    structure_str=job["structure_str"],
+                    num_classes=ds_row["num_classes"],
+                    remote_dataset_path=ds_row["remote_path"],
+                    epochs=job["epochs"],
+                    max_iters=job["max_iters"],
+                    batch_size=job["batch_size"],
+                    workers=job["workers"],
+                    lr=job["lr"],
+                    warmup=job["warmup"],
+                    resume_from=resume_from,
+                )
+            except Exception as e:  # noqa: BLE001
+                _fail(job_id, f"Training submission failed: {e}")
+                return None
+            _update_status(job_id, tapis_job_uuid=uuid, train_part=part)
 
         try:
-            state = tapis_service.get_status(uuid)
+            state = tapis_service.watch(uuid, submitted_by, stop=cancel_event,
+                                        on_state=_progress_recorder(job_id, uuid, submitted_by, done))
         except Exception as e:  # noqa: BLE001
             _fail(job_id, f"Lost contact with the training job {uuid}: {e}")
             return None
 
-        if state in tapis_service.TERMINAL_STATES:
-            break
-        time.sleep(settings.tapis_poll_seconds)
+        if state is None:  # cancelled (job_manager.cancel): stop the job on Expanse too
+            token = user_tokens.current(submitted_by)
+            if token:
+                try:
+                    tapis_service.cancel(token, uuid)
+                except Exception:  # noqa: BLE001
+                    pass
+            return None
 
-    if state != "FINISHED":
-        detail = tapis_service.get_last_message(uuid) or state
-        log = tapis_service.download_output(uuid, tapis_service.LOG_FILE)
-        if log:
-            detail += "\n" + log.decode(errors="replace")[-2000:]
+        if state == "FINISHED":
+            return uuid
+
+        ending = tapis_service.ending(uuid, submitted_by, cancel_event) if state == "FAILED" else None
+        if ending == tapis_service.TIME_LIMIT:
+            try:
+                done = tapis_service.epochs_done(uuid, submitted_by, cancel_event)
+            except Exception as e:  # noqa: BLE001
+                _fail(job_id, f"Couldn't read how far the training job {uuid} got: {e}")
+                return None
+            if cancel_event.is_set():
+                return None
+            if done is None:
+                _fail(job_id, f"Training stopped: no epoch finished within one Expanse job "
+                              f"({settings.tapis_max_minutes} minutes), so it can't continue "
+                              f"in another job.")
+                return None
+            part += 1
+            tries = 0
+            _update_status(job_id, epochs_done=done)
+            print(f"Job {job_id}: training continues in Expanse job {part} "
+                  f"({done} of {job['epochs']} epochs done)", flush=True)
+            resume_from, uuid = uuid, None
+            continue
+
+        if ending == tapis_service.NOT_STARTED and tries < len(_START_RETRY_MINUTES):
+            minutes = _START_RETRY_MINUTES[tries]
+            tries += 1
+            print(f"Job {job_id}: Expanse job {part} couldn't start; trying again in "
+                  f"{minutes} minutes", flush=True)
+            if resume_from:
+                # Meanwhile, point at the job it continues, so that a restart
+                # continues from that job's checkpoints too.
+                _update_status(job_id, tapis_job_uuid=resume_from, train_part=part - 1)
+            if cancel_event.wait(minutes * 60):
+                return None  # cancelled meanwhile
+            uuid = None
+            continue
+
+        if cancel_event.is_set():  # cancelled while asking how the job ended
+            return None
+        detail = tapis_service.failure_detail(uuid, submitted_by, state)
         _fail(job_id, f"Training job {state}: {detail}")
         return None
-
-    return uuid
 
 
 def execute_job(job_id: int, cancel_event: threading.Event):
@@ -406,7 +511,8 @@ def execute_job(job_id: int, cancel_event: threading.Event):
     try:
         if tapis_uuid is not None:
             best_val_acc = _fetch_trained_model(
-                tapis_uuid, structure_str, num_classes, save_dir, local_output_path,
+                job.get("submitted_by"), tapis_uuid, structure_str, num_classes,
+                save_dir, local_output_path,
             )
         else:
             _export_fresh_model(

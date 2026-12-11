@@ -9,7 +9,7 @@ from fastapi.responses import Response
 
 from ..config import settings
 from ..database import get_db
-from ..deps import apply_session_cookie, get_session
+from ..deps import get_session
 from ..services import storage_service
 from ..models import (
     DatasetListResponse,
@@ -23,7 +23,7 @@ from ..models import (
     SearchRequest,
     SearchResponse,
 )
-from ..services import dataset_service
+from ..services import dataset_service, resumable_uploads, user_tokens
 
 router = APIRouter(prefix="/api")
 
@@ -32,9 +32,19 @@ router = APIRouter(prefix="/api")
 
 def _dataset_status(row) -> str:
     """See DatasetResponse.status."""
-    if row.get("copy_status") in ("copying", "failed"):
+    if row.get("copy_status") in ("uploading", "checking", "copying", "deleting", "failed"):
         return row["copy_status"]
+    if dataset_service.is_expired(row):
+        return "expired"
     return "ready" if row["is_ready"] else "uploading"
+
+
+def _dataset_for_jobs(conn, dataset_id: int, user: str | None):
+    """The dataset a search or job asks for, if `user` may use it."""
+    row = conn.execute("SELECT * FROM datasets WHERE id=%s", (dataset_id,)).fetchone()
+    if row is None or not dataset_service.can_use(row, user):
+        raise HTTPException(404, "Dataset not found")
+    return row
 
 
 def _row_to_dataset(row) -> DatasetResponse:
@@ -50,6 +60,7 @@ def _row_to_dataset(row) -> DatasetResponse:
         uploaded_by=row.get("uploaded_by"),
         status=_dataset_status(row),
         status_detail=row.get("copy_error") if row.get("copy_status") == "failed" else None,
+        expires_on=dataset_service.expires_on(row),
     )
 
 
@@ -84,6 +95,10 @@ def _row_to_job(row) -> JobResponse:
         started_at=row["started_at"],
         finished_at=row["finished_at"],
         submitted_by=row["submitted_by"] if "submitted_by" in row_keys else None,
+        train_part=row.get("train_part"),
+        epochs_done=row.get("epochs_done"),
+        estimated_hours=row.get("estimated_hours"),
+        remote_state=row.get("remote_state"),
     )
 
 
@@ -99,19 +114,19 @@ def list_devices():
 # ── datasets ───────────────────────────────────────────────────────────────
 
 @router.get("/datasets", response_model=DatasetListResponse)
-def list_datasets():
+def list_datasets(session: dict = Depends(get_session)):
+    """The datasets you can search and train with: the built-in ones and
+    your own uploads (an admin's: every upload)."""
     with get_db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM datasets WHERE is_ready=1 ORDER BY id"
-        ).fetchall()
+        rows = dataset_service.usable_datasets(conn, session.get("tapis_username"))
     return DatasetListResponse(datasets=[_row_to_dataset(r) for r in rows])
 
 
 @router.get("/datasets/{dataset_id}", response_model=DatasetResponse)
-def get_dataset(dataset_id: int):
+def get_dataset(dataset_id: int, session: dict = Depends(get_session)):
     with get_db() as conn:
         row = conn.execute("SELECT * FROM datasets WHERE id=%s", (dataset_id,)).fetchone()
-    if row is None:
+    if row is None or not dataset_service.can_use(row, session.get("tapis_username")):
         raise HTTPException(404, "Dataset not found")
     return _row_to_dataset(row)
 
@@ -133,15 +148,15 @@ def upload_dataset(
     uploaded_by = session.get("tapis_username")
     if not uploaded_by:
         raise HTTPException(
-            403, "Connect your Tapis account (GET /account) before uploading a dataset."
+            403, "Log in through the ICICLE portal before uploading a dataset."
         )
 
     if not file.filename:
         raise HTTPException(400, "Filename is required")
 
-    allowed_ext = (".zip", ".tar", ".tar.gz", ".tgz")
-    if not any(file.filename.endswith(ext) for ext in allowed_ext):
-        raise HTTPException(400, f"Unsupported format. Allowed: {', '.join(allowed_ext)}")
+    if not file.filename.endswith(dataset_service.ARCHIVE_TYPES):
+        raise HTTPException(400, f"Unsupported format. Allowed: "
+                                 f"{', '.join(dataset_service.ARCHIVE_TYPES)}")
 
     if file.size is not None and file.size > settings.max_upload_bytes:
         raise HTTPException(413, "File too large: the maximum upload size is "
@@ -162,24 +177,31 @@ def upload_dataset(
 
 @router.delete("/datasets/{dataset_id}", response_model=MessageResponse)
 def delete_dataset(dataset_id: int, session: dict = Depends(get_session)):
-    """Delete an uploaded dataset. Only its uploader may, and only while no
-    job has used it: jobs keep a reference to their dataset, so deleting it
-    would mean erasing those jobs' records."""
+    """Delete an uploaded dataset. Only its uploader may, or an admin
+    (settings.admin_users), and only while no job has used it: jobs keep a
+    reference to their dataset, so deleting it would mean erasing those
+    jobs' records.
+
+    Its copy on Expanse is deleted by a job run with the caller's own login,
+    which can take a few minutes; the dataset is shown as 'deleting' and
+    disappears once that job finishes."""
+    username = session.get("tapis_username")
+    delete_job = None
     with get_db() as conn:
         # Locked until the delete commits, so no job can start using it meanwhile.
         row = conn.execute(
             "SELECT * FROM datasets WHERE id=%s FOR UPDATE", (dataset_id,)
         ).fetchone()
-        if row is None:
+        if row is None or not dataset_service.can_use(row, username):
             raise HTTPException(404, "Dataset not found")
         if not row["is_upload"]:
             raise HTTPException(400, "Cannot delete pre-configured datasets")
-        if not session.get("tapis_username") or row["uploaded_by"] != session["tapis_username"]:
-            raise HTTPException(403, "Only the user who uploaded this dataset can delete it.")
-        if row["copy_status"] == "copying":
+        busy = {"checking": "checked", "copying": "copied to Expanse",
+                "deleting": "deleted from Expanse"}
+        if row["copy_status"] in busy:
             raise HTTPException(
-                409, "This dataset is still being copied to the training system. "
-                     "Try again once it is ready or has failed."
+                409, f"This dataset is still being {busy[row['copy_status']]}. "
+                     f"Try again once that has finished."
             )
         used = conn.execute(
             "SELECT COUNT(*) AS n FROM jobs WHERE dataset_id=%s", (dataset_id,)
@@ -190,35 +212,42 @@ def delete_dataset(dataset_id: int, session: dict = Depends(get_session)):
                      f"deleting it would erase their records."
             )
 
-        # Its copy on the execution system goes first: if that can't be
-        # removed, nothing is deleted and the user can simply retry.
-        if row["copy_status"] is not None:
-            from ..services import tapis_service
+        if dataset_service.has_expanse_copy(row):
+            token = user_tokens.current(username)
+            if not token:
+                raise HTTPException(401, "Your login is about to expire. Reload the page and try again.")
             try:
-                tapis_service.delete_upload_dir(
-                    dataset_service.remote_upload_dir(row["id"], row["name"]))
+                delete_job = dataset_service.submit_delete(row, token)
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(
-                    502, f"Couldn't delete the dataset's copy on the training system, "
+                    502, f"Couldn't start deleting the dataset's copy on Expanse, "
                          f"so nothing was deleted: {e}"
                 )
-        dataset_service.delete_local_files(row["id"], row["name"])
-        conn.execute("DELETE FROM datasets WHERE id=%s", (dataset_id,))
+            conn.execute(
+                "UPDATE datasets SET copy_status='deleting', copy_error=NULL, is_ready=0, "
+                "remote_job_uuid=%s WHERE id=%s", (delete_job, dataset_id),
+            )
+        else:
+            resumable_uploads.cancel(dataset_id)  # if it is still arriving
+            dataset_service.delete_local_files(row["id"], row["name"])
+            conn.execute("DELETE FROM datasets WHERE id=%s", (dataset_id,))
+    if delete_job:
+        dataset_service.follow_delete(dataset_id, delete_job, username)
+        return MessageResponse(message=f"Deleting dataset {dataset_id} from Expanse. "
+                                       f"It disappears from the list once that's done.")
     return MessageResponse(message=f"Dataset {dataset_id} deleted")
 
 
 # ── search stub (full impl in Phase 3) ─────────────────────────────────────
 
 @router.post("/search", response_model=SearchResponse)
-def run_search(req: SearchRequest):
+def run_search(req: SearchRequest, session: dict = Depends(get_session)):
     """Run architecture search under a latency/FLOPs budget."""
     from ..services.search_service import run_search as do_search
 
     # Lookup dataset info
     with get_db() as conn:
-        ds = conn.execute("SELECT * FROM datasets WHERE id=%s", (req.dataset_id,)).fetchone()
-        if ds is None:
-            raise HTTPException(404, "Dataset not found")
+        ds = _dataset_for_jobs(conn, req.dataset_id, session.get("tapis_username"))
         dev = conn.execute(
             "SELECT * FROM device_configs WHERE name=%s", (req.device_type,)
         ).fetchone()
@@ -250,27 +279,21 @@ def run_search(req: SearchRequest):
 def create_job(req: JobCreateRequest, session: dict = Depends(get_session)):
     """Create and start a training job.
 
-    Requires a Tapis identity -- either a pass-through token the caller
-    already holds (e.g. injected by a hosting platform; takes priority when
-    present), or a connected account via /account -- so the submitter is
-    known and recorded for attribution. The job itself always runs under
-    the shared service account on Pitzer (see
-    `nas_runner._run_remote_training`), not the submitter's own credential.
+    Requires the caller's Tapis login (the token the ICICLE pod passes in):
+    the training job runs on Expanse with it, and the submitter is recorded.
     """
     from ..services.job_manager import job_manager
 
-    # `session` already reflects a validated pass-through token, if one was
-    # sent (see deps.get_session), so this covers both ways of identifying.
+    # The user of the validated Tapis token, if the request sent one
+    # (see deps.get_session).
     submitted_by = session.get("tapis_username")
     if not submitted_by:
         raise HTTPException(
-            403, "Connect your Tapis account (GET /account) before submitting a job."
+            403, "Log in through the ICICLE portal before submitting a job."
         )
 
     with get_db() as conn:
-        ds = conn.execute("SELECT * FROM datasets WHERE id=%s", (req.dataset_id,)).fetchone()
-        if ds is None:
-            raise HTTPException(404, "Dataset not found")
+        _dataset_for_jobs(conn, req.dataset_id, submitted_by)
         dev = conn.execute(
             "SELECT * FROM device_configs WHERE name=%s", (req.device_type,)
         ).fetchone()
@@ -348,6 +371,7 @@ def get_job_status(job_id: int, session: dict = Depends(get_session)):
     return JobStatusResponse(
         id=row["id"], status=row["status"],
         best_val_acc=row["best_val_acc"], error_message=row["error_message"],
+        epochs_done=row.get("epochs_done"), remote_state=row.get("remote_state"),
     )
 
 
@@ -368,7 +392,7 @@ def cancel_job(job_id: int, session: dict = Depends(get_session)):
 # ── download ───────────────────────────────────────────────────────────────
 
 @router.get("/download/{job_id}")
-def download_model(job_id: int, response: Response, session: dict = Depends(get_session)):
+def download_model(job_id: int, session: dict = Depends(get_session)):
     with get_db() as conn:
         row = _owned_job_row(conn, job_id, session)
     if row["status"] != "completed":
@@ -380,9 +404,8 @@ def download_model(job_id: int, response: Response, session: dict = Depends(get_
 
     filename = Path(object_key).name
     data = storage_service.download_object(object_key)
-    download = Response(
+    return Response(
         content=data,
         media_type="application/octet-stream",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
-    return apply_session_cookie(response, download)
