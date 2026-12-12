@@ -16,7 +16,7 @@ from starlette.requests import ClientDisconnect
 
 from ..config import settings
 from ..deps import get_session
-from ..services import dataset_service, resumable_uploads
+from ..services import dataset_service, resumable_uploads, tapis_service
 
 router = APIRouter(prefix="/api/uploads", include_in_schema=False)
 _TUS = {"Tus-Resumable": "1.0.0"}
@@ -42,6 +42,9 @@ def _metadata(header: str) -> dict[str, str]:
 def start_upload(request: Request, session: dict = Depends(get_session)):
     """Start an upload. The response's Location is where its pieces go."""
     owner = _uploader(session)
+    problem = tapis_service.access_problem(owner)
+    if problem:
+        raise HTTPException(403, problem)
     meta = _metadata(request.headers.get("Upload-Metadata", ""))
     name, filename = meta.get("name", "").strip(), meta.get("filename", "")
     length = request.headers.get("Upload-Length", "")

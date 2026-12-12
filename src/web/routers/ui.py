@@ -12,7 +12,7 @@ from ..config import settings
 from ..database import get_db
 from ..deps import get_session
 from .api import _dataset_for_jobs, _row_to_dataset, _row_to_job
-from ..services import dataset_service
+from ..services import dataset_service, tapis_service
 
 router = APIRouter()
 
@@ -185,6 +185,9 @@ def search_run(
     user = session.get("tapis_username")
     if not user:
         return form_error("Log in through the ICICLE portal before submitting a job.")
+    problem = tapis_service.access_problem(user)
+    if problem:
+        return form_error(problem)
     if not 1 <= epochs <= settings.max_epochs:
         return form_error(f"Epochs must be between 1 and {settings.max_epochs:,}.")
 

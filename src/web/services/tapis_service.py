@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import re
 import threading
+import time
 from typing import Callable, Optional, TypeVar
 
 from ..config import settings
@@ -43,6 +44,11 @@ CHECKPOINT_FILE = "best-params_rank0.pth"    # always present
 METRICS_FILE = "best_metrics.json"
 LOG_FILE = "tapisjob.out"
 EPOCHS_FILE = "train_metrics.csv"            # a line per epoch trained in that job
+
+# The Tapis system the apps run their jobs on (execSystemId in tapis/*.app.json).
+# ICICLE gives access to it only to the accounts on its list, on request.
+EXPANSE_SYSTEM = "expanse-tapis-static"
+EXPANSE_ACCESS_CONTACT = "Brijesh Brunda Yogananda (brundayogananda.1@osu.edu)"
 
 # Where the upload app keeps each upload: a folder per upload job, named after
 # the job, holding the dataset's archive (tapis/fnas-lcd-expanse-upload-*.json).
@@ -85,6 +91,38 @@ def get_userinfo(access_token: str) -> str:
         raise RuntimeError(f"Tapis userinfo request failed "
                            f"({resp.status_code}): {resp.text[:300]}")
     return resp.json()["result"]["username"]
+
+
+def access_problem(username: Optional[str]) -> Optional[str]:
+    """Why `username` can't start work on Expanse now, or None if Tapis
+    confirms that their account may use EXPANSE_SYSTEM. Tapis refuses it to
+    accounts not on ICICLE's list, and then their jobs' files too, so no
+    training of theirs could finish. Tapis is asked up to 3 times, 5 s apart.
+    If it neither confirms nor refuses, as in an outage, or the site has no
+    login of theirs to ask with, as just before it expires, the user is told
+    to try again later, so that only users Tapis lets in start anything."""
+    import requests
+
+    if not settings.tapis_enabled:
+        return None
+    token = user_tokens.current(username)
+    for attempt in range(3 if token else 0):
+        if attempt:
+            time.sleep(5)
+        try:
+            status = requests.get(f"{settings.tapis_base_url}/v3/systems/{EXPANSE_SYSTEM}",
+                                  headers={"X-Tapis-Token": token}, timeout=10).status_code
+        except requests.RequestException:
+            continue
+        if status == 200:
+            return None
+        if status == 403:
+            return (f"Your ICICLE account ({username}) doesn't have access to SDSC Expanse "
+                    f"({EXPANSE_SYSTEM}), which FNAS-LCD needs to train your models. Ask "
+                    f"{EXPANSE_ACCESS_CONTACT} to add your account, then try again.")
+    return (f"FNAS-LCD couldn't check with Tapis that your ICICLE account ({username}) has "
+            f"access to SDSC Expanse ({EXPANSE_SYSTEM}), which it needs to train your models. "
+            "Please try again in a few minutes.")
 
 
 # ── keeping a user's login (the service's OAuth client) ────────────────────
